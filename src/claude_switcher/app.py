@@ -73,7 +73,7 @@ class ClaudeSwitcherApp(rumps.App):
         self._refresh_in_progress = False
         self._switch_in_progress: set[str] = set()
         self._last_hello: dict[str, float] = {}
-        self._claude_poller = claude_rows.UsagePoller()
+        self._claude_poller = claude_rows.UsagePoller(store_path=claude_rows.LAST_USAGE_PATH)
         self._logo_fetching: set[str] = set()
         self._last_fetch_started = 0.0
         # Refresh when the menu opens. NSMenu holds its delegate weakly, so keep a reference.
