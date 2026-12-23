@@ -5,9 +5,11 @@ import time
 from pathlib import Path
 
 import rumps
-from Foundation import NSOperationQueue
+from AppKit import NSImage
+from Foundation import NSOperationQueue, NSMakeSize
 
-from claude_switcher import keychain
+from claude_switcher import keychain, logos
+from claude_switcher.account_display import account_rows
 from claude_switcher.auto_switch import (
     account_key,
     choose_auto_switch_target,
@@ -72,6 +74,7 @@ class ClaudeSwitcherApp(rumps.App):
         self._switch_in_progress: set[str] = set()
         self._last_hello: dict[str, float] = {}
         self._claude_poller = claude_rows.UsagePoller()
+        self._logo_fetching: set[str] = set()
         self._first_launch()
         self._rebuild_menu()
         self._fetch_all_usage()
@@ -161,19 +164,24 @@ class ClaudeSwitcherApp(rumps.App):
         header.set_callback(None)
         self.menu.add(header)
 
+        rows = {row.email: row for row in account_rows(accounts)}
         for account in accounts:
+            row = rows[account.email]
             has_creds = self._has_credentials(account)
-            prefix = "\u25C9  " if account.active else "\u25CB  "
             if has_creds:
-                label = f"{prefix}{account.email} ({account.subscription_type})"
                 callback = (
                     self._on_claude_account_click
                     if provider == "claude"
                     else self._on_codex_account_click
                 )
-                item = rumps.MenuItem(label, callback=callback)
+                item = rumps.MenuItem(row.label, callback=callback)
             else:
-                item = rumps.MenuItem(f"{prefix}{account.email} (unavailable)", callback=None)
+                item = rumps.MenuItem(f"{row.label}: unavailable", callback=None)
+            item.state = 1 if account.active else 0
+            item._menuitem.setToolTip_(row.tooltip)
+            image = self._row_image(row)
+            if image is not None:
+                item._menuitem.setImage_(image)
             item._email = account.email
             item._provider = provider
             self.menu.add(item)
@@ -186,6 +194,36 @@ class ClaudeSwitcherApp(rumps.App):
                 usage_label._provider = provider
                 self._usage_items[key] = usage_label
                 self.menu.add(usage_label)
+
+    def _row_image(self, row):
+        """Company logo (cached), else a system symbol: person for personal, building for company."""
+        path = logos.cached_logo(row.domain)
+        image = NSImage.alloc().initWithContentsOfFile_(str(path)) if path else None
+        if image is None:
+            symbol = "person.crop.circle.fill" if row.kind == "personal" else "building.2.fill"
+            description = "Personal account" if row.kind == "personal" else "Company account"
+            image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, description)
+            if image is not None:
+                image.setTemplate_(True)
+        if image is not None:
+            image.setSize_(NSMakeSize(16, 16))
+        if row.domain and logos.needs_fetch(row.domain) and row.domain not in self._logo_fetching:
+            self._logo_fetching.add(row.domain)
+            threading.Thread(target=self._fetch_logo, args=(row.domain,), daemon=True).start()
+        return image
+
+    def _fetch_logo(self, domain: str):
+        try:
+            found = logos.fetch_logo(domain)
+        except Exception:
+            found = None
+
+        def _finish():
+            self._logo_fetching.discard(domain)
+            if found:
+                self._rebuild_menu()
+
+        _on_main_thread(_finish)
 
     def _add_auto_switch_menu(self):
         settings = load_settings(self.config_path)
