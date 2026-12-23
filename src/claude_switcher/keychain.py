@@ -2,9 +2,15 @@
 
 import re
 import subprocess
+import threading
 
 CLAUDE_SERVICE = "Claude Code-credentials"
 KEYCHAIN_TIMEOUT_SECONDS = 5
+
+# Held around any read-modify-write of saved credentials (switching, token refresh).
+# A refresh rotates the refresh token, so a switch that reads the old blob mid-refresh
+# would install a revoked token.
+CREDENTIALS_LOCK = threading.RLock()
 
 
 def read_credentials(service: str) -> str | None:

@@ -14,6 +14,9 @@ from claude_switcher.core import (
 )
 from claude_switcher.config import AccountInfo
 
+CRED_A = '{"claudeAiOauth":{"accessToken":"tok-a","refreshToken":"ref-a"}}'
+CRED_B = '{"claudeAiOauth":{"accessToken":"tok-b","refreshToken":"ref-b"}}'
+
 
 class TestClaudeCLI:
     @patch("claude_switcher.core.shutil.which")
@@ -79,19 +82,21 @@ class TestSwitchAccount:
         add_account(AccountInfo("b@test.com", "pro", "Org B", False, "userb",
                                 oauth_account={"emailAddress": "b@test.com"}), config_path)
 
-        mock_kc.read_credentials.side_effect = [
-            '{"accessToken":"refreshed-a"}',
-            '{"accessToken":"tok-b"}',
-        ]
+        store = {
+            "Claude Code-credentials": CRED_A,
+            "claude-switcher:a@test.com": '{"claudeAiOauth":{"accessToken":"old-a","refreshToken":"r"}}',
+            "claude-switcher:b@test.com": CRED_B,
+        }
+        mock_kc.read_credentials.side_effect = store.get
         mock_read_oauth.return_value = {"emailAddress": "a@test.com"}
 
         switch_account("b@test.com", config_path)
 
         mock_kc.write_credentials.assert_any_call(
-            "claude-switcher:a@test.com", "usera", '{"accessToken":"refreshed-a"}'
+            "claude-switcher:a@test.com", "usera", CRED_A
         )
         mock_kc.write_credentials.assert_any_call(
-            "Claude Code-credentials", "userb", '{"accessToken":"tok-b"}'
+            "Claude Code-credentials", "userb", CRED_B
         )
         mock_write_oauth.assert_called_once_with({"emailAddress": "b@test.com"})
 
@@ -103,7 +108,7 @@ class TestSwitchAccount:
         from claude_switcher.config import add_account, AccountInfo
         add_account(AccountInfo("a@test.com", "pro", "Org", True, "u"), config_path)
         add_account(AccountInfo("b@test.com", "pro", "Org", False, "u"), config_path)
-        mock_kc.read_credentials.side_effect = ['{"tok":"a"}', None]
+        mock_kc.read_credentials.side_effect = {"Claude Code-credentials": CRED_A}.get
         mock_read_oauth.return_value = None
 
         try:
@@ -124,10 +129,7 @@ class TestAddNewAccount:
         from claude_switcher.config import add_account, AccountInfo
         add_account(AccountInfo("a@test.com", "pro", "Org A", True, "usera"), config_path)
 
-        mock_kc.read_credentials.side_effect = [
-            '{"accessToken":"tok-a"}',
-            '{"accessToken":"tok-new"}',
-        ]
+        mock_kc.read_credentials.side_effect = lambda service: CRED_A if service.startswith("claude-switcher") else CRED_B
         mock_kc.read_account_attribute.side_effect = ["newuser"]
         mock_kc.delete_credentials.return_value = False
         mock_login.return_value = True
@@ -197,7 +199,10 @@ class TestCoreWithMixedProviders:
             AccountInfo("user@test.com", "plus", "", True, "codex-user", provider="codex"),
             config_path,
         )
-        mock_kc.read_credentials.side_effect = ['{"token":"current"}', '{"token":"target"}']
+        mock_kc.read_credentials.side_effect = {
+            "Claude Code-credentials": CRED_A,
+            "claude-switcher:other@test.com": CRED_B,
+        }.get
         mock_read_oauth.return_value = {"emailAddress": "user@test.com"}
 
         switch_account("other@test.com", config_path)
