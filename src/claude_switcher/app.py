@@ -33,6 +33,8 @@ from claude_switcher.config import (
     load_settings,
     update_settings,
     REFRESH_MINUTES_CHOICES,
+    REFRESH_RANDOM,
+    next_refresh_delay,
     set_auto_switch_enabled,
     DEFAULT_CONFIG_PATH,
 )
@@ -54,6 +56,8 @@ PROVIDER_LABELS = {
 }
 APP_NAME = "AI Account Switcher"
 AUTO_SWITCH_COOLDOWN_SECONDS = 60
+# The timer only checks whether a refresh is due; no network work happens per tick.
+TICK_SECONDS = 30
 
 
 def _on_main_thread(fn):
@@ -79,12 +83,14 @@ class ClaudeSwitcherApp(rumps.App):
         # Refresh when the menu opens. NSMenu holds its delegate weakly, so keep a reference.
         self._menu_delegate = menu_views.MenuOpenDelegate.alloc().initWithCallback_(self._on_menu_open)
         self.menu._menu.setDelegate_(self._menu_delegate)
+        # The app decides when the active account is due (fixed or random delay); the
+        # poller only keeps a floor just under the 2-minute minimum.
+        self._claude_poller.live_interval = min(REFRESH_MINUTES_CHOICES) * 60 - TICK_SECONDS
+        self._next_refresh_at = 0.0
         self._first_launch()
         self._rebuild_menu()
         self._fetch_all_usage()
-        refresh_seconds = load_settings(self.config_path).refresh_minutes * 60
-        self._claude_poller.live_interval = refresh_seconds
-        self._auto_switch_timer = rumps.Timer(self._on_periodic_usage_refresh, refresh_seconds)
+        self._auto_switch_timer = rumps.Timer(self._on_tick, TICK_SECONDS)
         self._auto_switch_timer.start()
 
     def _first_launch(self):
@@ -255,6 +261,12 @@ class ClaudeSwitcherApp(rumps.App):
             item._minutes = minutes
             item.state = 1 if settings.refresh_minutes == minutes else 0
             refresh_menu.add(item)
+        refresh_menu.add(rumps.separator)
+        low, high = min(REFRESH_MINUTES_CHOICES), max(REFRESH_MINUTES_CHOICES)
+        item = rumps.MenuItem(f"Random ({low}\u2013{high} minutes)", callback=self._on_choose_refresh_minutes)
+        item._minutes = REFRESH_RANDOM
+        item.state = 1 if settings.refresh_minutes == REFRESH_RANDOM else 0
+        refresh_menu.add(item)
         settings_menu.add(refresh_menu)
 
         for title, name in (
@@ -269,13 +281,8 @@ class ClaudeSwitcherApp(rumps.App):
 
     def _on_choose_refresh_minutes(self, sender):
         update_settings(self.config_path, refresh_minutes=sender._minutes)
-        seconds = sender._minutes * 60
-        self._claude_poller.live_interval = seconds
-        # rumps ignores a new interval on a running timer started less than one interval
-        # ago, so restart it explicitly (start() fires once right away).
-        self._auto_switch_timer.stop()
-        self._auto_switch_timer.interval = seconds
-        self._auto_switch_timer.start()
+        # Re-plan from the last refresh, so a shorter choice takes effect at once.
+        self._next_refresh_at = self._last_fetch_started + next_refresh_delay(sender._minutes)
         self._rebuild_menu()
 
     def _on_toggle_setting(self, sender):
@@ -429,6 +436,9 @@ class ClaudeSwitcherApp(rumps.App):
             return
         self._refresh_in_progress = True
         self._last_fetch_started = time.time()
+        # Any refresh (timer, menu open, switch) pushes the next background one back.
+        refresh_setting = load_settings(self.config_path).refresh_minutes
+        self._next_refresh_at = self._last_fetch_started + next_refresh_delay(refresh_setting)
         before = get_active_account(self.config_path, provider="claude")
 
         def _fetch():
@@ -577,8 +587,9 @@ class ClaudeSwitcherApp(rumps.App):
         self._claude_poller.refresh_stale()
         self._fetch_all_usage()
 
-    def _on_periodic_usage_refresh(self, _):
-        self._fetch_all_usage()
+    def _on_tick(self, _):
+        if time.time() >= self._next_refresh_at:
+            self._fetch_all_usage()
 
     def _on_remove_account(self, sender):
         """Remove a saved account."""

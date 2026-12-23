@@ -41,7 +41,7 @@ Open the menu bar icon to:
 - click any Claude or Codex account to make it active (the active one has a checkmark; hover a row for its email and plan)
 - **Add Account -> Claude Code** runs `claude auth login`; **Add Account -> Codex CLI** opens a Terminal with `codex login`
 - refresh usage with the button at the right of the section header (opening the menu also refreshes numbers older than a minute)
-- **Settings**: auto-switch at limit (per provider), refresh every 2-5 minutes (default 5), auto-start an idle 5-hour window, notifications on/off
+- **Settings**: auto-switch at limit (per provider), refresh every 2, 3, 4 or 5 minutes, or a random 2-5 minutes each time (default 5), auto-start an idle 5-hour window, notifications on/off
 - **Remove Account** deletes a saved, inactive account from the Keychain
 
 After switching Claude, verify from any terminal:
