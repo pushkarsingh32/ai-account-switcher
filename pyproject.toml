@@ -3,13 +3,13 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "claude-account-switcher"
+name = "ai-account-switcher"
 version = "0.5.2"
 description = "macOS menu bar app to switch between Claude Code and Codex CLI accounts instantly"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-keywords = ["claude", "claude-code", "codex", "account-switcher", "macos", "menu-bar"]
+keywords = ["claude", "claude-code", "codex", "account-switcher", "multi-account", "usage", "rate-limit", "macos", "menu-bar"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Operating System :: MacOS",
@@ -28,7 +28,7 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/pushkarsingh32/claude-account-switcher"
+Repository = "https://github.com/pushkarsingh32/ai-account-switcher"
 
 [project.scripts]
 ai-account-switcher = "claude_switcher.app:main"
