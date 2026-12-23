@@ -127,3 +127,40 @@ def test_manual_refresh_does_not_bypass_retry_after(three_accounts):
         clock.now += 5
         poller.all_rows(config)
     assert len(calls) == n
+
+
+def test_menu_open_refreshes_only_numbers_older_than_a_minute(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=lambda t: (calls.append(t), fake_request(t))[1]):
+        poller.all_rows(config)
+        n = len(calls)
+        clock.now += 30
+        poller.refresh_stale()  # menu opened 30 s later: nothing is old enough
+        poller.all_rows(config)
+        assert len(calls) == n
+        clock.now += claude_rows.MENU_OPEN_MIN_AGE_SECONDS
+        poller.refresh_stale()  # opened again past the minimum age: every account refreshes
+        poller.all_rows(config)
+        assert len(calls) == n + 3
+
+
+def test_menu_open_never_bypasses_retry_after(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+
+    def limited(token):
+        calls.append(token)
+        return {"error": {"code": "rate_limited", "retry_after": 3600.0}}
+
+    with patch.object(usage, "_request_usage", side_effect=limited):
+        poller.all_rows(config)
+        n = len(calls)
+        clock.now += 120
+        poller.refresh_stale()
+        poller.all_rows(config)
+    assert len(calls) == n
