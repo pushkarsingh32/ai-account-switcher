@@ -29,6 +29,8 @@ class AppSettings:
     auto_switch_threshold: float = 100.0
     # Send a 1-token message when an account's 5-hour window is idle, so it starts now.
     auto_start_window: bool = False
+    # Routine notifications (switched, added, removed). Problem alerts always show.
+    notifications: bool = True
 
 
 def _default_settings_dict() -> dict:
@@ -83,6 +85,7 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
         auto_switch=auto_switch,
         auto_switch_threshold=threshold,
         auto_start_window=bool(data.get("auto_start_window", defaults.auto_start_window)),
+        notifications=bool(data.get("notifications", defaults.notifications)),
     )
 
 
@@ -168,11 +171,15 @@ def save_settings(settings: AppSettings, path: Path = DEFAULT_CONFIG_PATH) -> No
     _write_config_data(data, path)
 
 
-def set_auto_start_window(enabled: bool, path: Path = DEFAULT_CONFIG_PATH) -> None:
-    """Enable or disable the auto-start of idle 5-hour windows."""
+def update_settings(path: Path = DEFAULT_CONFIG_PATH, **changes: bool) -> AppSettings:
+    """Change on/off settings by name (e.g. notifications=False) and save them."""
     settings = load_settings(path)
-    settings.auto_start_window = bool(enabled)
+    for name, value in changes.items():
+        if name not in AppSettings.__dataclass_fields__ or name == "auto_switch":
+            raise ValueError(f"Unknown setting: {name}")
+        setattr(settings, name, bool(value))
     save_settings(settings, path)
+    return settings
 
 
 def is_auto_switch_enabled(provider: str, path: Path = DEFAULT_CONFIG_PATH) -> bool:
