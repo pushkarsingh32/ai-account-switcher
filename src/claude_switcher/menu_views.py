@@ -41,6 +41,20 @@ class _ButtonTarget(NSObject):
         self._callback()
 
 
+class MenuOpenDelegate(NSObject):
+    """NSMenu delegate that calls back when the menu is about to open."""
+
+    def initWithCallback_(self, callback):
+        self = objc.super(MenuOpenDelegate, self).init()
+        if self is None:
+            return None
+        self._callback = callback
+        return self
+
+    def menuWillOpen_(self, _menu):
+        self._callback()
+
+
 def section_header(title: str, on_refresh=None) -> NSView:
     """Section title on the left and, optionally, a refresh button on the right.
 

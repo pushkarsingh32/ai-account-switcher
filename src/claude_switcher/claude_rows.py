@@ -15,8 +15,10 @@ CLOBBERED_LABEL = "Saved login is another account's: remove and re-add"
 LOGIN_REQUIRED_LABEL = ERROR_LABELS["login_required"]
 
 
-LIVE_INTERVAL_SECONDS = 120
+LIVE_INTERVAL_SECONDS = 300
 SAVED_INTERVAL_SECONDS = 600
+# Opening the menu refreshes numbers older than this, so frequent opens cannot flood the API.
+MENU_OPEN_MIN_AGE_SECONDS = 60
 DEFAULT_BACKOFF_SECONDS = 900
 
 
@@ -52,6 +54,12 @@ class UsagePoller:
         self._last_shown: dict[str, UsageState] = {}
         self._next_poll: dict[str, float] = {}
         self._retry_until: dict[str, float] = {}  # from Anthropic's Retry-After; never cleared early
+        self._last_polled: dict[str, float] = {}
+
+    def refresh_stale(self, min_age: float = MENU_OPEN_MIN_AGE_SECONDS) -> None:
+        """On menu open: make numbers older than min_age due now. Retry-After still holds."""
+        for email, polled_at in self._last_polled.items():
+            self._next_poll[email] = min(self._next_poll.get(email, 0), polled_at + min_age)
 
     def poll_now(self) -> None:
         """Skip the normal intervals on the next refresh (manual refresh, switch). Retry-After still holds."""
@@ -68,6 +76,7 @@ class UsagePoller:
     def _poll(self, account, is_live, auto_start, may_send_hello) -> UsageState:
         now = self._clock()
         email = account.email
+        self._last_polled[email] = now
         interval = LIVE_INTERVAL_SECONDS if is_live else SAVED_INTERVAL_SECONDS
         if not is_live and not saved_login_belongs_to_account(account):
             self._next_poll[email] = now + interval
