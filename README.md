@@ -13,7 +13,7 @@ This is a fork of [Symbioose/claude-account-switcher](https://github.com/Symbioo
 - **Saved accounts stay fresh.** Claude access tokens last a few hours. Saved, non-active accounts are now refreshed with their refresh token (the live login is never touched, since Claude Code manages it).
 - **Clear status labels:** `Login required`, `Rate limited`, `Offline`, or "Saved login is another account's" instead of one generic "unavailable".
 - **Short account labels.** Each row shows the company name and logo (or "Personal" with a person icon) instead of the full email; hover a row to see the email, plan and org. Labels come from each account's own data (email domain, plan, org name), so nothing is configured per user. Logos are fetched from the company's own website and cached for a week; only if that site has no usable icon is the domain (never the email) sent to Google's favicon service.
-- **5h usage in the menu bar** next to the icon.
+- **5h usage in the menu bar** next to the icon, a refresh button on the section header, and a Settings menu (auto-switch, auto-start 5h window, notifications on/off; problem alerts always show).
 - **Polite polling.** Anthropic's usage endpoint rate-limits each account strictly (a 429 can mean an hour's wait). The active account refreshes every 2 minutes, saved accounts every 10, `Retry-After` is always honoured, and the last real numbers stay on screen marked "as of HH:MM".
 - **Optional: auto-start the 5-hour window.** Claude's 5-hour window starts at your first message. When enabled, the app sends a 1-token message (`hi`, Claude Haiku) from an account whose window is idle, so the next window starts and resets sooner. This sends a real message through your subscription login and counts a tiny amount of usage. It is **off by default**, and runs at most once per account every 15 minutes.
 
@@ -21,7 +21,11 @@ Saved accounts, Keychain entries (`claude-switcher:*`, `codex-switcher:*`) and t
 
 ## Install
 
-Build from source (below), then copy `dist/AI Account Switcher.app` to `/Applications`. The app is not signed: on first launch open **System Settings -> Privacy & Security** and click **Open Anyway**.
+1. Download `AI-Account-Switcher-vX.Y.Z.zip` from the [latest release](https://github.com/pushkarsingh32/claude-account-switcher/releases/latest) (Apple Silicon Macs).
+2. Unzip it and drag **AI Account Switcher.app** to `/Applications`.
+3. Launch it; it appears in the menu bar. The app is ad-hoc signed, not notarized, so on first launch macOS may block it: open **System Settings -> Privacy & Security** and click **Open Anyway** (or run `xattr -dr com.apple.quarantine "/Applications/AI Account Switcher.app"`).
+
+Or build from source (below).
 
 It can be installed next to the original "Claude Switcher" (different bundle id), but run only one of them at a time: both write the same config and Keychain entries.
 
