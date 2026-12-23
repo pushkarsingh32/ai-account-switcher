@@ -1,6 +1,5 @@
 """The user's symptom: with 3+ accounts, a row showed another account's usage or none."""
 
-import json
 from unittest.mock import patch
 
 import pytest
@@ -164,3 +163,33 @@ def test_menu_open_never_bypasses_retry_after(three_accounts):
         poller.refresh_stale()
         poller.all_rows(config)
     assert len(calls) == n
+
+
+def test_last_numbers_survive_a_restart(three_accounts, tmp_path):
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    clock = Clock()
+    with patch.object(usage, "_request_usage", side_effect=fake_request):
+        claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    assert store.exists() and oct(store.stat().st_mode & 0o777) == "0o600"
+
+    # App restarts while Anthropic is rate limiting.
+    restarted = claude_rows.UsagePoller(clock=clock, store_path=store)
+    with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 1800.0}}):
+        _, states = restarted.all_rows(config)
+    assert states["c@x.com"].windows[0].percent == 10.0
+    assert "as of" in states["c@x.com"].display
+
+
+def test_corrupt_store_is_ignored(three_accounts, tmp_path):
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    store.write_text("{not json")
+    with patch.object(usage, "_request_usage", side_effect=fake_request):
+        _, states = claude_rows.UsagePoller(clock=Clock(), store_path=store).all_rows(config)
+    assert states["a@x.com"].windows[0].percent == 63.0
+
+
+def test_old_snapshot_shows_date():
+    assert claude_rows._as_of(2_000_000_000.0 - 3 * 86400, now=2_000_000_000.0)[:3].isalpha()
+    assert ":" in claude_rows._as_of(2_000_000_000.0 - 60, now=2_000_000_000.0)

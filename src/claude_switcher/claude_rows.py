@@ -1,5 +1,7 @@
 """Decide where each Claude account's usage comes from, for the menu rows."""
 
+import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -20,6 +22,16 @@ SAVED_INTERVAL_SECONDS = 600
 # Opening the menu refreshes numbers older than this, so frequent opens cannot flood the API.
 MENU_OPEN_MIN_AGE_SECONDS = 60
 DEFAULT_BACKOFF_SECONDS = 900
+# Application Support, not Caches: macOS may clear Caches, and these numbers are what
+# the menu shows after a restart while Anthropic is rate limiting.
+LAST_USAGE_PATH = Path.home() / "Library" / "Application Support" / "ai-account-switcher" / "last_usage.json"
+
+
+def _as_of(at: float, now: float | None = None) -> str:
+    """'14:05' for today, 'Dec 22 14:05' for older snapshots."""
+    now = time.time() if now is None else now
+    same_day = time.localtime(at)[:3] == time.localtime(now)[:3]
+    return time.strftime("%H:%M" if same_day else "%b %d %H:%M", time.localtime(at))
 
 
 def _fetch_with_warmup(account, is_live, auto_start, may_send_hello) -> dict | None:
@@ -32,6 +44,11 @@ def _fetch_with_warmup(account, is_live, auto_start, may_send_hello) -> dict | N
         if warmup.start_window(account.email, is_live):
             usage = fetch()
     return usage
+
+
+def _usage_fields(usage: dict) -> dict:
+    """Keep only what the menu needs from a usage response."""
+    return {key: usage[key] for key in ("five_hour", "seven_day") if isinstance(usage.get(key), dict)}
 
 
 def _format_wait(seconds: float) -> str:
@@ -48,9 +65,11 @@ class UsagePoller:
     Retry-After is honoured, and the last real numbers stay on screen meanwhile.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.time):
+    def __init__(self, clock: Callable[[], float] = time.time, store_path: Path | None = None):
         self._clock = clock
-        self._last_good: dict[str, tuple[UsageState, float]] = {}
+        self._store_path = store_path
+        # Raw usage response + when it was read, so reset countdowns are recomputed later.
+        self._last_good: dict[str, tuple[dict, float]] = self._load()
         self._last_shown: dict[str, UsageState] = {}
         self._next_poll: dict[str, float] = {}
         self._retry_until: dict[str, float] = {}  # from Anthropic's Retry-After; never cleared early
@@ -65,13 +84,38 @@ class UsagePoller:
         """Skip the normal intervals on the next refresh (manual refresh, switch). Retry-After still holds."""
         self._next_poll.clear()
 
+    def _load(self) -> dict[str, tuple[dict, float]]:
+        if not self._store_path:
+            return {}
+        try:
+            data = json.loads(self._store_path.read_text(encoding="utf-8"))
+            return {
+                email: (entry["usage"], float(entry["at"]))
+                for email, entry in data.items()
+                if isinstance(entry, dict) and isinstance(entry.get("usage"), dict)
+            }
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return {}
+
+    def _save(self) -> None:
+        if not self._store_path:
+            return
+        try:
+            self._store_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = self._store_path.with_name(self._store_path.name + ".tmp")
+            payload = {email: {"usage": usage, "at": at} for email, (usage, at) in self._last_good.items()}
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._store_path)
+        except OSError:
+            pass  # showing stale numbers is a nicety; never break a refresh over it
+
     def _stale(self, email: str, reason: str) -> UsageState:
         good = self._last_good.get(email)
-        if not good:
+        state = claude_usage_state(good[0]) if good else None
+        if not state or not state.available:
             return UsageState(available=False, display=reason)
-        state, at = good
-        stamp = time.strftime("%H:%M", time.localtime(at))
-        return replace(state, display=f"{state.display} (as of {stamp})")
+        return replace(state, display=f"{state.display} (as of {_as_of(good[1], self._clock())})")
 
     def _poll(self, account, is_live, auto_start, may_send_hello) -> UsageState:
         now = self._clock()
@@ -93,7 +137,8 @@ class UsagePoller:
         self._next_poll[email] = now + interval
         state = claude_usage_state(usage)
         if state.available:
-            self._last_good[email] = (state, now)
+            self._last_good[email] = (_usage_fields(usage), now)
+            self._save()
             return state
         if isinstance(error, dict) and error.get("code") == "offline":
             return self._stale(email, state.display)
