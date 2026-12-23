@@ -70,7 +70,7 @@ def _fetch_codex_usage_once(creds_json: str) -> dict | None:
         req.add_header("Authorization", f"Bearer {token}")
         req.add_header("ChatGPT-Account-Id", account_id)
         req.add_header("Accept", "application/json")
-        req.add_header("User-Agent", "ai-account-switcher/0.5.2")
+        req.add_header("User-Agent", "ai-account-switcher/0.5.3")
 
         try:
             with urlopen(req, timeout=10) as resp:

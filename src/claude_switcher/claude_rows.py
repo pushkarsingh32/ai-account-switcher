@@ -110,6 +110,11 @@ class UsagePoller:
         except OSError:
             pass  # showing stale numbers is a nicety; never break a refresh over it
 
+    def _rate_limited_state(self, email: str, now: float) -> UsageState:
+        """Built from the stored deadline each time, so the countdown moves."""
+        wait = max(0.0, self._retry_until.get(email, now) - now)
+        return self._stale(email, f"Rate limited by Anthropic, retry in {_format_wait(wait)}")
+
     def _stale(self, email: str, reason: str) -> UsageState:
         good = self._last_good.get(email)
         state = claude_usage_state(good[0]) if good else None
@@ -132,7 +137,7 @@ class UsagePoller:
             wait = float(error.get("retry_after") or 0) or DEFAULT_BACKOFF_SECONDS
             self._retry_until[email] = now + wait
             self._next_poll[email] = now + interval
-            return self._stale(email, f"Rate limited by Anthropic, retry in {_format_wait(wait)}")
+            return self._rate_limited_state(email, now)
 
         self._next_poll[email] = now + interval
         state = claude_usage_state(usage)
@@ -164,7 +169,8 @@ class UsagePoller:
             is_live = bool(live) and email == live.email
             wait_until = max(self._next_poll.get(email, 0), self._retry_until.get(email, 0))
             if email in self._last_shown and now < wait_until:
-                states[email] = self._last_shown[email]
+                limited = now < self._retry_until.get(email, 0)
+                states[email] = self._rate_limited_state(email, now) if limited else self._last_shown[email]
                 continue
             try:
                 states[email] = self._poll(account, is_live, auto_start, may_send_hello)
