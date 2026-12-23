@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-account-switcher"
-version = "0.4.3"
+version = "0.5.0"
 description = "macOS menu bar app to switch between Claude Code and Codex CLI accounts instantly"
 readme = "README.md"
 license = "MIT"
@@ -28,10 +28,10 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/Symbioose/claude-account-switcher"
+Repository = "https://github.com/pushkarsingh32/claude-account-switcher"
 
 [project.scripts]
-claude-switcher = "claude_switcher.app:main"
+ai-account-switcher = "claude_switcher.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

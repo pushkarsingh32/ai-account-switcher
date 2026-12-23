@@ -18,11 +18,11 @@ OPTIONS = {
     "argv_emulation": False,
     # LSUIElement=True = menu bar app only (no Dock icon, no Cmd+Tab entry)
     "plist": {
-        "CFBundleName": "Claude Switcher",
-        "CFBundleDisplayName": "Claude Switcher",
-        "CFBundleIdentifier": "com.emilejouannet.claude-switcher",
-        "CFBundleVersion": "0.4.3",
-        "CFBundleShortVersionString": "0.4.3",
+        "CFBundleName": "AI Account Switcher",
+        "CFBundleDisplayName": "AI Account Switcher",
+        "CFBundleIdentifier": "com.pushkarsingh32.ai-account-switcher",
+        "CFBundleVersion": "0.5.0",
+        "CFBundleShortVersionString": "0.5.0",
         "LSUIElement": True,
         "LSMinimumSystemVersion": "12.0",
     },
@@ -35,6 +35,6 @@ OPTIONS = {
 
 setup(
     app=APP,
-    name="Claude Switcher",
+    name="AI Account Switcher",
     options={"py2app": OPTIONS},
 )

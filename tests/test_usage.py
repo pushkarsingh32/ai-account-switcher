@@ -67,13 +67,13 @@ class TestFormatUsage:
         }
         result = format_usage(usage)
         assert "5h 43% (2h 0m)" in result
-        assert "7j 18% (5d 14h)" in result
+        assert "7d 18% (5d 14h)" in result
 
     def test_returns_unavailable_for_none(self):
-        assert format_usage(None) == "Usage indisponible"
+        assert format_usage(None) == "Usage unavailable"
 
     def test_returns_unavailable_for_empty(self):
-        assert format_usage({}) == "Usage indisponible"
+        assert format_usage({}) == "Usage unavailable"
 
     def test_usage_state_marks_exhausted_at_100(self):
         usage = {
