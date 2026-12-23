@@ -27,6 +27,8 @@ class AppSettings:
         default_factory=lambda: {provider: False for provider in DEFAULT_PROVIDERS}
     )
     auto_switch_threshold: float = 100.0
+    # Send a 1-token message when an account's 5-hour window is idle, so it starts now.
+    auto_start_window: bool = False
 
 
 def _default_settings_dict() -> dict:
@@ -52,8 +54,11 @@ def _write_config_data(data: dict, path: Path = DEFAULT_CONFIG_PATH) -> None:
     data.setdefault("version", CONFIG_VERSION)
     data.setdefault("settings", _default_settings_dict())
     data.setdefault("accounts", [])
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.chmod(path, 0o600)
+    # Write to a temp file and rename: a crash mid-write must not leave a half-written config.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def _settings_from_dict(data: dict | None) -> AppSettings:
@@ -74,7 +79,11 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
     except (TypeError, ValueError):
         threshold = defaults.auto_switch_threshold
 
-    return AppSettings(auto_switch=auto_switch, auto_switch_threshold=threshold)
+    return AppSettings(
+        auto_switch=auto_switch,
+        auto_switch_threshold=threshold,
+        auto_start_window=bool(data.get("auto_start_window", defaults.auto_start_window)),
+    )
 
 
 def load_accounts(path: Path = DEFAULT_CONFIG_PATH) -> list[AccountInfo]:
@@ -157,6 +166,13 @@ def save_settings(settings: AppSettings, path: Path = DEFAULT_CONFIG_PATH) -> No
     data["settings"] = asdict(settings)
     data["accounts"] = data.get("accounts", [])
     _write_config_data(data, path)
+
+
+def set_auto_start_window(enabled: bool, path: Path = DEFAULT_CONFIG_PATH) -> None:
+    """Enable or disable the auto-start of idle 5-hour windows."""
+    settings = load_settings(path)
+    settings.auto_start_window = bool(enabled)
+    save_settings(settings, path)
 
 
 def is_auto_switch_enabled(provider: str, path: Path = DEFAULT_CONFIG_PATH) -> bool:

@@ -29,17 +29,19 @@ from claude_switcher.config import (
     load_accounts,
     get_active_account,
     load_settings,
+    set_auto_start_window,
     set_auto_switch_enabled,
     DEFAULT_CONFIG_PATH,
 )
 from claude_switcher.core import (
     check_claude_cli,
     import_current_account,
+    saved_login_belongs_to_account,
     switch_account,
     add_new_account,
     remove_saved_account,
 )
-from claude_switcher.usage import fetch_usage_for_account, fetch_active_usage, claude_usage_state
+from claude_switcher import claude_rows, warmup
 from claude_switcher.usage_state import UsageState
 
 
@@ -47,7 +49,9 @@ PROVIDER_LABELS = {
     "claude": "Claude Code",
     "codex": "Codex CLI",
 }
+APP_NAME = "AI Account Switcher"
 AUTO_SWITCH_COOLDOWN_SECONDS = 60
+USAGE_REFRESH_SECONDS = 120
 
 
 def _on_main_thread(fn):
@@ -66,10 +70,11 @@ class ClaudeSwitcherApp(rumps.App):
         self._last_auto_switch_attempt: dict[str, float] = {}
         self._refresh_in_progress = False
         self._switch_in_progress: set[str] = set()
+        self._last_hello: dict[str, float] = {}
         self._first_launch()
         self._rebuild_menu()
         self._fetch_all_usage()
-        self._auto_switch_timer = rumps.Timer(self._on_periodic_usage_refresh, 300)
+        self._auto_switch_timer = rumps.Timer(self._on_periodic_usage_refresh, USAGE_REFRESH_SECONDS)
         self._auto_switch_timer.start()
 
     def _first_launch(self):
@@ -86,7 +91,7 @@ class ClaudeSwitcherApp(rumps.App):
             if imported:
                 imported_any = True
                 rumps.notification(
-                    title="Claude Switcher",
+                    title=APP_NAME,
                     subtitle="Claude account imported",
                     message=f"{imported.email} ({imported.subscription_type})",
                 )
@@ -97,14 +102,14 @@ class ClaudeSwitcherApp(rumps.App):
             except Exception as exc:
                 imported = None
                 rumps.notification(
-                    title="Claude Switcher",
+                    title=APP_NAME,
                     subtitle="Codex import skipped",
                     message=str(exc),
                 )
             if imported:
                 imported_any = True
                 rumps.notification(
-                    title="Claude Switcher",
+                    title=APP_NAME,
                     subtitle="Codex account imported",
                     message=f"{imported.email} ({imported.subscription_type})",
                 )
@@ -112,7 +117,7 @@ class ClaudeSwitcherApp(rumps.App):
         if not imported_any and not claude_available and not codex_available:
             rumps.alert(
                 title="CLI not found",
-                message="Please install Claude Code or Codex CLI before using Claude Switcher.",
+                message="Please install Claude Code or Codex CLI before using AI Account Switcher.",
             )
 
     def _rebuild_menu(self):
@@ -190,6 +195,9 @@ class ClaudeSwitcherApp(rumps.App):
             item.state = 1 if settings.auto_switch.get(provider, False) else 0
             auto_menu.add(item)
         self.menu.add(auto_menu)
+        warm = rumps.MenuItem("Auto-start 5h window (Claude)", callback=self._on_toggle_auto_start_window)
+        warm.state = 1 if settings.auto_start_window else 0
+        self.menu.add(warm)
 
     def _has_credentials(self, account) -> bool:
         service = (
@@ -198,6 +206,17 @@ class ClaudeSwitcherApp(rumps.App):
             else f"codex-switcher:{account.email}"
         )
         return keychain.read_credentials(service) is not None
+
+    def _can_auto_switch_to(self, account) -> bool:
+        """Skip saved logins that would fail or install another account's tokens."""
+        if not self._has_credentials(account):
+            return False
+        if account.provider != "claude":
+            return True
+        state = self._usage_state_cache.get(account_key(account))
+        if state and state.display in (claude_rows.CLOBBERED_LABEL, claude_rows.LOGIN_REQUIRED_LABEL):
+            return False
+        return saved_login_belongs_to_account(account)
 
     def _on_claude_account_click(self, sender):
         self._switch_account("claude", sender._email)
@@ -211,7 +230,7 @@ class ClaudeSwitcherApp(rumps.App):
             return
         if provider in self._switch_in_progress:
             rumps.notification(
-                title="Claude Switcher",
+                title=APP_NAME,
                 subtitle=f"{PROVIDER_LABELS[provider]} switch already running",
                 message="Wait for the current switch to finish.",
             )
@@ -235,7 +254,7 @@ class ClaudeSwitcherApp(rumps.App):
                     rumps.alert(title="Error", message=error)
                 else:
                     rumps.notification(
-                        title="Claude Switcher",
+                        title=APP_NAME,
                         subtitle=f"{PROVIDER_LABELS[provider]} account switched",
                         message=email,
                     )
@@ -260,18 +279,18 @@ class ClaudeSwitcherApp(rumps.App):
                 result = add_new_account(self.config_path)
                 if result:
                     title, subtitle, message = (
-                        "Claude Switcher",
+                        APP_NAME,
                         "Claude account added",
                         f"{result.email} ({result.subscription_type})",
                     )
                 else:
                     title, subtitle, message = (
-                        "Claude Switcher",
+                        APP_NAME,
                         "Cancelled",
                         "Login was cancelled or failed.",
                     )
             except Exception as exc:
-                title, subtitle, message = "Claude Switcher", "Error", str(exc)
+                title, subtitle, message = APP_NAME, "Error", str(exc)
 
             def _finish():
                 rumps.notification(title=title, subtitle=subtitle, message=message)
@@ -296,18 +315,18 @@ class ClaudeSwitcherApp(rumps.App):
                 result = add_new_codex_account(self.config_path)
                 if result:
                     title, subtitle, message = (
-                        "Claude Switcher",
+                        APP_NAME,
                         "Codex account added",
                         f"{result.email} ({result.subscription_type})",
                     )
                 else:
                     title, subtitle, message = (
-                        "Claude Switcher",
+                        APP_NAME,
                         "Cancelled",
                         "Login was cancelled or failed.",
                     )
             except Exception as exc:
-                title, subtitle, message = "Claude Switcher", "Error", str(exc)
+                title, subtitle, message = APP_NAME, "Error", str(exc)
 
             def _finish():
                 rumps.notification(title=title, subtitle=subtitle, message=message)
@@ -325,28 +344,46 @@ class ClaudeSwitcherApp(rumps.App):
         set_auto_switch_enabled(provider, enabled, self.config_path)
         self._rebuild_menu()
         rumps.notification(
-            title="Claude Switcher",
+            title=APP_NAME,
             subtitle=f"Auto-switch {PROVIDER_LABELS[provider]}",
             message="Enabled" if enabled else "Disabled",
         )
+
+    def _on_toggle_auto_start_window(self, sender):
+        enabled = not load_settings(self.config_path).auto_start_window
+        set_auto_start_window(enabled, self.config_path)
+        sender.state = 1 if enabled else 0
 
     def _fetch_all_usage(self):
         """Fetch usage for all accounts in a background thread."""
         if self._refresh_in_progress:
             return
         self._refresh_in_progress = True
-        accounts = load_accounts(self.config_path)
-        active_by_provider = {
-            "claude": get_active_account(self.config_path, provider="claude"),
-            "codex": get_active_account(self.config_path, provider="codex"),
-        }
+        before = get_active_account(self.config_path, provider="claude")
 
         def _fetch():
             auto_switch_results = []
+            active_changed = False
             try:
-                for account in accounts:
+                # The live login can change outside the app (/login in Claude Code), so
+                # all_rows works out who is live from the Keychain before reading usage.
+                settings = load_settings(self.config_path)
+                claude_live, claude_states = claude_rows.all_rows(
+                    self.config_path, settings.auto_start_window, self._may_send_hello
+                )
+                after = get_active_account(self.config_path, provider="claude")
+                active_changed = (before and before.email) != (after and after.email)
+                self._title_state = claude_states.get(claude_live.email) if claude_live else None
+                codex_active = get_active_account(self.config_path, provider="codex")
+
+                for account in load_accounts(self.config_path):
+                    if account.provider == "claude":
+                        state = claude_states.get(account.email)
+                        if state is None:
+                            continue
+                    else:
+                        state = self._fetch_usage_state(account, codex_active)
                     key = account_key(account)
-                    state = self._fetch_usage_state(account, active_by_provider.get(account.provider))
                     self._usage_state_cache[key] = state
                     self._usage_cache[key] = state.display
 
@@ -357,8 +394,9 @@ class ClaudeSwitcherApp(rumps.App):
             finally:
                 def _finish():
                     self._refresh_in_progress = False
-                    if any(result["status"] == "switched" for result in auto_switch_results):
+                    if active_changed or any(result["status"] == "switched" for result in auto_switch_results):
                         self._rebuild_menu()
+                    self._update_title()
                     self._update_usage_labels()
                     for result in auto_switch_results:
                         self._notify_auto_switch_result(result)
@@ -369,15 +407,21 @@ class ClaudeSwitcherApp(rumps.App):
 
         threading.Thread(target=_fetch, daemon=True).start()
 
+    def _may_send_hello(self, email: str) -> bool:
+        now = time.time()
+        if now - self._last_hello.get(email, 0) < warmup.COOLDOWN_SECONDS:
+            return False
+        self._last_hello[email] = now
+        return True
+
+    def _update_title(self):
+        """Show the live Claude account's 5-hour usage next to the menu bar icon."""
+        state = getattr(self, "_title_state", None)
+        window = next((w for w in state.windows if w.label == "5h"), None) if state else None
+        self.title = f"{window.percent:.0f}%" if window else ""
+
     def _fetch_usage_state(self, account, active_account) -> UsageState:
         try:
-            if account.provider == "claude":
-                usage = (
-                    fetch_active_usage()
-                    if active_account and active_account.email == account.email
-                    else fetch_usage_for_account(account.email)
-                )
-                return claude_usage_state(usage)
             if account.provider == "codex":
                 usage = (
                     fetch_active_codex_usage()
@@ -415,7 +459,7 @@ class ClaudeSwitcherApp(rumps.App):
             accounts=accounts,
             active_email=active.email,
             usage_by_account=self._usage_state_cache,
-            has_credentials=self._has_credentials,
+            has_credentials=self._can_auto_switch_to,
             threshold=settings.auto_switch_threshold,
         )
         if not target:
@@ -441,19 +485,19 @@ class ClaudeSwitcherApp(rumps.App):
         label = PROVIDER_LABELS[provider]
         if result["status"] == "switched":
             rumps.notification(
-                title="Claude Switcher",
+                title=APP_NAME,
                 subtitle=f"Auto-switched {label}",
                 message=result["email"],
             )
         elif result["status"] == "no_target":
             rumps.notification(
-                title="Claude Switcher",
+                title=APP_NAME,
                 subtitle=f"{label} limit reached",
                 message="No available account to switch to.",
             )
         elif result["status"] == "error":
             rumps.notification(
-                title="Claude Switcher",
+                title=APP_NAME,
                 subtitle=f"{label} auto-switch failed",
                 message=result.get("message", "Unknown error"),
             )
@@ -489,7 +533,7 @@ class ClaudeSwitcherApp(rumps.App):
         else:
             remove_codex_account(email, self.config_path)
         rumps.notification(
-            title="Claude Switcher",
+            title=APP_NAME,
             subtitle=f"{PROVIDER_LABELS[provider]} account removed",
             message=email,
         )

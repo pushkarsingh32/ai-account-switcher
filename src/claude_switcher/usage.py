@@ -142,6 +142,14 @@ def fetch_usage(service: str) -> dict | None:
     return _request_usage(token)
 
 
+def _same_login(saved: str | None, live: str | None) -> bool:
+    """True if a backup is the account currently in the live Claude Code slot."""
+    a, b = _oauth(saved), _oauth(live)
+    if a.get("accountUuid") and a.get("accountUuid") == b.get("accountUuid"):
+        return True
+    return bool(a.get("refreshToken")) and a.get("refreshToken") == b.get("refreshToken")
+
+
 def refresh_saved_account(email: str) -> str | None:
     """Refresh a saved account's tokens and store them. Returns the new blob.
 
@@ -153,6 +161,8 @@ def refresh_saved_account(email: str) -> str | None:
         # Read inside the lock: a switch or another refresh may have just changed it.
         creds = keychain.read_credentials(service)
         if not creds:
+            return None
+        if _same_login(creds, keychain.read_credentials(keychain.CLAUDE_SERVICE)):
             return None
         refreshed = refresh_credentials(creds)
         if refreshed:

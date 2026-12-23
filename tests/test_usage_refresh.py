@@ -93,3 +93,11 @@ def test_401_on_valid_looking_token_refreshes_once(kc):
 ])
 def test_error_labels(code, label):
     assert claude_usage_state({"error": {"code": code}}).display.startswith(label)
+
+
+def test_never_refreshes_the_live_login(kc):
+    """Rotating the live refresh token would log out running Claude Code sessions."""
+    kc.entries["Claude Code-credentials"] = kc.entries["claude-switcher:a@x.com"]
+    with patch.object(usage, "_post_refresh") as post:
+        fetch_usage_for_account("a@x.com")
+    post.assert_not_called()
