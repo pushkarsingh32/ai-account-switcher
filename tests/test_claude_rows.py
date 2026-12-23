@@ -193,3 +193,15 @@ def test_corrupt_store_is_ignored(three_accounts, tmp_path):
 def test_old_snapshot_shows_date():
     assert claude_rows._as_of(2_000_000_000.0 - 3 * 86400, now=2_000_000_000.0)[:3].isalpha()
     assert ":" in claude_rows._as_of(2_000_000_000.0 - 60, now=2_000_000_000.0)
+
+
+def test_rate_limit_countdown_moves_while_waiting(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 1800.0}}):
+        _, first = poller.all_rows(config)
+        assert first["c@x.com"].display.endswith("retry in 30m")
+        clock.now += 600  # 10 minutes later, still inside the wait, no new request
+        _, later = poller.all_rows(config)
+    assert later["c@x.com"].display.endswith("retry in 20m")
