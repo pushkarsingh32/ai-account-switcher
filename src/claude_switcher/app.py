@@ -75,6 +75,10 @@ class ClaudeSwitcherApp(rumps.App):
         self._last_hello: dict[str, float] = {}
         self._claude_poller = claude_rows.UsagePoller()
         self._logo_fetching: set[str] = set()
+        self._last_fetch_started = 0.0
+        # Refresh when the menu opens. NSMenu holds its delegate weakly, so keep a reference.
+        self._menu_delegate = menu_views.MenuOpenDelegate.alloc().initWithCallback_(self._on_menu_open)
+        self.menu._menu.setDelegate_(self._menu_delegate)
         self._first_launch()
         self._rebuild_menu()
         self._fetch_all_usage()
@@ -403,6 +407,7 @@ class ClaudeSwitcherApp(rumps.App):
         if self._refresh_in_progress:
             return
         self._refresh_in_progress = True
+        self._last_fetch_started = time.time()
         before = get_active_account(self.config_path, provider="claude")
 
         def _fetch():
@@ -543,6 +548,14 @@ class ClaudeSwitcherApp(rumps.App):
     def _on_refresh_usage(self, _):
         """Refresh usage data for all accounts."""
         self._claude_poller.poll_now()
+        self._fetch_all_usage()
+
+    def _on_menu_open(self):
+        # Floor for the whole refresh (Codex has no per-account poller); Claude accounts
+        # are further limited per account by the poller and Retry-After.
+        if time.time() - self._last_fetch_started < claude_rows.MENU_OPEN_MIN_AGE_SECONDS:
+            return
+        self._claude_poller.refresh_stale()
         self._fetch_all_usage()
 
     def _on_periodic_usage_refresh(self, _):
