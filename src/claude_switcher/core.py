@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import subprocess
+import functools
 import time
 from pathlib import Path
 
@@ -151,21 +152,107 @@ def import_current_account(config_path: Path = DEFAULT_CONFIG_PATH) -> AccountIn
     return account
 
 
-def switch_account(target_email: str, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
-    """Switch to a different account. Saves current credentials first."""
-    active = get_active_account(config_path)
+def _with_credentials_lock(fn):
+    """Serialise credential read-modify-write with background token refresh."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with keychain.CREDENTIALS_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
 
-    if active:
-        current_creds = keychain.read_credentials(CLAUDE_SERVICE)
-        if current_creds:
-            keychain.write_credentials(
-                f"claude-switcher:{active.email}", active.keychain_account, current_creds
-            )
-        # Save current oauthAccount state from ~/.claude.json
-        current_oauth = _read_oauth_account()
-        if current_oauth:
-            active.oauth_account = current_oauth
-            add_account(active, config_path)
+
+def _oauth_fields(creds_json: str | None) -> dict:
+    try:
+        data = json.loads(creds_json or "")
+        oauth = data.get("claudeAiOauth")
+        return oauth if isinstance(oauth, dict) else {}
+    except (json.JSONDecodeError, AttributeError):
+        return {}
+
+
+def is_usable_credentials(creds_json: str | None) -> bool:
+    """False for blobs Claude Code blanks on logout (empty access/refresh token)."""
+    oauth = _oauth_fields(creds_json)
+    return bool(oauth.get("accessToken")) and bool(oauth.get("refreshToken"))
+
+
+def account_uuid(account: AccountInfo) -> str | None:
+    """The account's own uuid, or None if its stored profile belongs to someone else.
+
+    Older versions could copy another account's profile into an entry (switching while
+    the live login had changed outside the app), so the profile is only trusted when
+    its email matches the entry.
+    """
+    profile = account.oauth_account or {}
+    profile_email = profile.get("emailAddress")
+    if profile_email and profile_email != account.email:
+        return None
+    return profile.get("accountUuid")
+
+
+def saved_login_belongs_to_account(account: AccountInfo) -> bool:
+    """False when the account's Keychain backup holds a different account's tokens."""
+    profile_email = (account.oauth_account or {}).get("emailAddress")
+    if profile_email and profile_email != account.email:
+        return False
+    own_uuid = account_uuid(account)
+    saved_uuid = _oauth_fields(keychain.read_credentials(f"claude-switcher:{account.email}")).get("accountUuid")
+    return not (own_uuid and saved_uuid and own_uuid != saved_uuid)
+
+
+def identify_live_account(config_path: Path = DEFAULT_CONFIG_PATH) -> AccountInfo | None:
+    """Return the saved Claude account that the live Claude Code login belongs to.
+
+    The live login can change outside this app (`/login`, `claude auth login`), so the
+    config's `active` flag is not trusted. Match on accountUuid from the live Keychain
+    blob, falling back to the email in ~/.claude.json.
+    """
+    accounts = [a for a in load_accounts(config_path) if a.provider == "claude"]
+    live_uuid = _oauth_fields(keychain.read_credentials(CLAUDE_SERVICE)).get("accountUuid")
+    if live_uuid:
+        for account in accounts:
+            if account_uuid(account) == live_uuid:
+                return account
+    live_email = (_read_oauth_account() or {}).get("emailAddress")
+    if live_email:
+        for account in accounts:
+            if account.email == live_email:
+                return account
+    return None
+
+
+@_with_credentials_lock
+def reconcile_live_account(config_path: Path = DEFAULT_CONFIG_PATH) -> AccountInfo | None:
+    """Make config + backups agree with the live login. Returns the live account.
+
+    Marks the live account active and copies the live tokens into its own backup
+    (Claude Code rotates tokens, so the backup would otherwise go stale). A blanked
+    blob is never written over a backup.
+    """
+    live = identify_live_account(config_path)
+    creds = keychain.read_credentials(CLAUDE_SERVICE)
+    if not live:
+        # Logged in as an account the app has never seen: save it rather than lose it.
+        if is_usable_credentials(creds) and _oauth_fields(creds).get("accountUuid"):
+            return import_current_account(config_path)
+        return None
+    service = f"claude-switcher:{live.email}"
+    if is_usable_credentials(creds) and keychain.read_credentials(service) != creds:
+        keychain.write_credentials(service, live.keychain_account, creds)
+    current_oauth = _read_oauth_account()
+    if current_oauth and current_oauth.get("emailAddress") == live.email and current_oauth != live.oauth_account:
+        live.oauth_account = current_oauth
+        add_account(live, config_path)
+    if not live.active:
+        set_active_account(live.email, config_path, provider="claude")
+        live.active = True
+    return live
+
+
+@_with_credentials_lock
+def switch_account(target_email: str, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+    """Switch to a different account. Saves the live credentials under their real owner first."""
+    reconcile_live_account(config_path)
 
     _validate_email(target_email)
     target_creds = keychain.read_credentials(f"claude-switcher:{target_email}")
@@ -178,6 +265,13 @@ def switch_account(target_email: str, config_path: Path = DEFAULT_CONFIG_PATH) -
     )
     if not target_account:
         raise RuntimeError(f"Account {target_email} not found in config")
+    if not saved_login_belongs_to_account(target_account):
+        raise RuntimeError(
+            f"The saved login for {target_email} belongs to another account. "
+            "Remove it and add it again."
+        )
+    if not is_usable_credentials(target_creds):
+        raise RuntimeError(f"The saved login for {target_email} was logged out. Add the account again.")
 
     keychain.write_credentials(CLAUDE_SERVICE, target_account.keychain_account, target_creds)
 
@@ -190,13 +284,7 @@ def switch_account(target_email: str, config_path: Path = DEFAULT_CONFIG_PATH) -
 
 def add_new_account(config_path: Path = DEFAULT_CONFIG_PATH) -> AccountInfo | None:
     """Add a new account via claude auth login. Returns AccountInfo or None if cancelled."""
-    active = get_active_account(config_path)
-    if active:
-        current_creds = keychain.read_credentials(CLAUDE_SERVICE)
-        if current_creds:
-            keychain.write_credentials(
-                f"claude-switcher:{active.email}", active.keychain_account, current_creds
-            )
+    active = reconcile_live_account(config_path) or get_active_account(config_path)
 
     run_auth_logout()
 

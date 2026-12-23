@@ -1,0 +1,129 @@
+"""The user's symptom: with 3+ accounts, a row showed another account's usage or none."""
+
+import json
+from unittest.mock import patch
+
+import pytest
+
+from claude_switcher import claude_rows, core, usage
+from claude_switcher.config import AccountInfo, add_account
+
+from tests.test_live_account import FakeKeychain, LIVE, blob
+
+PERCENT_BY_TOKEN = {"live-b": 34.0, "saved-a": 63.0, "saved-c": 10.0}
+
+
+def fake_request(token):
+    if token not in PERCENT_BY_TOKEN:
+        return {"error": {"code": "unauthorized"}}
+    return {"five_hour": {"utilization": PERCENT_BY_TOKEN[token], "resets_at": "2099-01-01T00:00:00Z"}}
+
+
+@pytest.fixture
+def three_accounts(tmp_path):
+    """Config says A is active; the live login is B (changed via /login); C is idle."""
+    config = tmp_path / "accounts.json"
+    for email, active in (("a@x.com", True), ("b@x.com", False), ("c@x.com", False)):
+        uuid = "uuid-" + email[0]
+        add_account(AccountInfo(email, "max", "", active, "user",
+                                oauth_account={"emailAddress": email, "accountUuid": uuid}), config)
+    kc = FakeKeychain({
+        LIVE: blob("uuid-b", "live-b"),
+        "claude-switcher:a@x.com": blob("uuid-a", "saved-a"),
+        "claude-switcher:b@x.com": blob("uuid-b", "", ""),
+        "claude-switcher:c@x.com": blob("uuid-c", "saved-c"),
+    })
+    with patch.object(core, "keychain", kc), patch.object(usage, "keychain", kc), \
+         patch.object(core, "_read_oauth_account", return_value={"emailAddress": "b@x.com", "accountUuid": "uuid-b"}), \
+         patch.object(core, "_write_oauth_account"), \
+         patch.object(usage, "_request_usage", side_effect=fake_request):
+        yield config, kc
+
+
+def test_each_row_shows_its_own_account(three_accounts):
+    config, _ = three_accounts
+    live, states = claude_rows.all_rows(config)
+    assert live.email == "b@x.com"
+    assert states["a@x.com"].windows[0].percent == 63.0
+    assert states["b@x.com"].windows[0].percent == 34.0
+    assert states["c@x.com"].windows[0].percent == 10.0
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_rate_limit_keeps_last_numbers_and_waits_retry_after(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+
+    def limited_for_c(token):
+        calls.append(token)
+        if token == "saved-c" and len([t for t in calls if t == "saved-c"]) > 1:
+            return {"error": {"code": "rate_limited", "retry_after": 3600.0}}
+        return fake_request(token)
+
+    with patch.object(usage, "_request_usage", side_effect=limited_for_c):
+        _, first = poller.all_rows(config)
+        assert first["c@x.com"].windows[0].percent == 10.0
+
+        clock.now += claude_rows.SAVED_INTERVAL_SECONDS + 1
+        _, second = poller.all_rows(config)
+        # 429: still shows the last real numbers, marked as stale
+        assert second["c@x.com"].windows[0].percent == 10.0
+        assert "as of" in second["c@x.com"].display
+
+        c_calls = calls.count("saved-c")
+        clock.now += claude_rows.SAVED_INTERVAL_SECONDS + 1  # 10 min later, still inside Retry-After
+        poller.all_rows(config)
+        assert calls.count("saved-c") == c_calls  # did not ask again
+
+        clock.now += 3600
+        poller.all_rows(config)
+        assert calls.count("saved-c") == c_calls + 1
+
+
+def test_saved_accounts_poll_less_often_than_live(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=lambda t: (calls.append(t), fake_request(t))[1]):
+        poller.all_rows(config)
+        clock.now += claude_rows.LIVE_INTERVAL_SECONDS + 1
+        poller.all_rows(config)
+    assert calls.count("live-b") == 2
+    assert calls.count("saved-a") == 1 and calls.count("saved-c") == 1
+
+
+def test_rate_limited_with_no_history_says_when(three_accounts):
+    config, _ = three_accounts
+    poller = claude_rows.UsagePoller(clock=Clock())
+    with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 1800.0}}):
+        _, states = poller.all_rows(config)
+    assert states["c@x.com"].display == "Rate limited by Anthropic, retry in 30m"
+
+
+def test_manual_refresh_does_not_bypass_retry_after(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+
+    def limited(token):
+        calls.append(token)
+        return {"error": {"code": "rate_limited", "retry_after": 3600.0}}
+
+    with patch.object(usage, "_request_usage", side_effect=limited):
+        poller.all_rows(config)
+        n = len(calls)
+        poller.poll_now()
+        clock.now += 5
+        poller.all_rows(config)
+    assert len(calls) == n
