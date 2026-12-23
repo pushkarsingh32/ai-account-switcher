@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import pytest
+from dataclasses import replace
 
 from claude_switcher import claude_rows, core, usage
 from claude_switcher.config import AccountInfo, add_account
@@ -205,3 +206,24 @@ def test_rate_limit_countdown_moves_while_waiting(three_accounts):
         clock.now += 600  # 10 minutes later, still inside the wait, no new request
         _, later = poller.all_rows(config)
     assert later["c@x.com"].display.endswith("retry in 20m")
+
+
+def test_menu_bar_title_always_shows_something():
+    from claude_switcher.usage_state import UsageState, UsageWindow
+    live = UsageState(True, "5h 49%", (UsageWindow("5h", 49.0),))
+    assert claude_rows.menu_bar_title(live) == "49%"
+    assert claude_rows.menu_bar_title(replace(live, stale=True)) == "~49%"
+    assert claude_rows.menu_bar_title(UsageState(False, "Rate limited by Anthropic, retry in 12m")) == "--%"
+    assert claude_rows.menu_bar_title(None) == ""  # no Claude account at all
+
+
+def test_rate_limited_row_with_saved_numbers_is_marked_stale(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    with patch.object(usage, "_request_usage", side_effect=fake_request):
+        poller.all_rows(config)
+    clock.now += claude_rows.LIVE_INTERVAL_SECONDS + 1
+    with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 600.0}}):
+        live, states = poller.all_rows(config)
+    assert claude_rows.menu_bar_title(states[live.email]) == "~34%"

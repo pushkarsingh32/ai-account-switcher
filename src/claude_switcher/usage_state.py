@@ -15,6 +15,7 @@ class UsageState:
     available: bool
     display: str
     windows: tuple[UsageWindow, ...] = ()
+    stale: bool = False  # last known numbers, shown while fresh ones cannot be read
 
     @property
     def max_percent(self) -> float | None:
