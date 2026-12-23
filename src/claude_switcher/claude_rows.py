@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from claude_switcher import warmup
-from claude_switcher.config import AccountInfo, DEFAULT_CONFIG_PATH, load_accounts
+from claude_switcher.config import AccountInfo, DEFAULT_CONFIG_PATH, DEFAULT_REFRESH_MINUTES, load_accounts
 from claude_switcher.core import reconcile_live_account, saved_login_belongs_to_account
 from claude_switcher.usage import ERROR_LABELS, claude_usage_state, fetch_active_usage, fetch_usage_for_account
 from claude_switcher.usage_state import UsageState
@@ -17,7 +17,7 @@ CLOBBERED_LABEL = "Saved login is another account's: remove and re-add"
 LOGIN_REQUIRED_LABEL = ERROR_LABELS["login_required"]
 
 
-LIVE_INTERVAL_SECONDS = 300
+LIVE_INTERVAL_SECONDS = DEFAULT_REFRESH_MINUTES * 60
 SAVED_INTERVAL_SECONDS = 600
 # Opening the menu refreshes numbers older than this, so frequent opens cannot flood the API.
 MENU_OPEN_MIN_AGE_SECONDS = 60
@@ -80,6 +80,7 @@ class UsagePoller:
     def __init__(self, clock: Callable[[], float] = time.time, store_path: Path | None = None):
         self._clock = clock
         self._store_path = store_path
+        self.live_interval = LIVE_INTERVAL_SECONDS  # set from Settings -> Refresh every
         # Raw usage response + when it was read, so reset countdowns are recomputed later.
         self._last_good: dict[str, tuple[dict, float]] = self._load()
         self._last_shown: dict[str, UsageState] = {}
@@ -138,7 +139,7 @@ class UsagePoller:
         now = self._clock()
         email = account.email
         self._last_polled[email] = now
-        interval = LIVE_INTERVAL_SECONDS if is_live else SAVED_INTERVAL_SECONDS
+        interval = self.live_interval if is_live else SAVED_INTERVAL_SECONDS
         if not is_live and not saved_login_belongs_to_account(account):
             self._next_poll[email] = now + interval
             return UsageState(available=False, display=CLOBBERED_LABEL)
