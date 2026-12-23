@@ -69,7 +69,12 @@ def _request_usage(token: str) -> dict:
         if exc.code in (401, 403):
             return _error("unauthorized")
         if exc.code == 429:
-            return _error("rate_limited")
+            error = _error("rate_limited")
+            try:
+                error["error"]["retry_after"] = float(exc.headers.get("Retry-After", 0))
+            except (TypeError, ValueError, AttributeError):
+                pass
+            return error
         return _error("http_error")
     except (urllib.error.URLError, TimeoutError, OSError):
         return _error("offline")
