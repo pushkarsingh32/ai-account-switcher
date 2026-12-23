@@ -227,3 +227,17 @@ def test_rate_limited_row_with_saved_numbers_is_marked_stale(three_accounts):
     with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 600.0}}):
         live, states = poller.all_rows(config)
     assert claude_rows.menu_bar_title(states[live.email]) == "~34%"
+
+
+def test_live_interval_follows_setting(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    poller.live_interval = 120
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=lambda t: (calls.append(t), fake_request(t))[1]):
+        poller.all_rows(config)
+        clock.now += 121
+        poller.all_rows(config)
+    assert calls.count("live-b") == 2
+    assert calls.count("saved-a") == 1  # saved accounts keep their own 10-minute interval

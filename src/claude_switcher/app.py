@@ -32,6 +32,7 @@ from claude_switcher.config import (
     get_active_account,
     load_settings,
     update_settings,
+    REFRESH_MINUTES_CHOICES,
     set_auto_switch_enabled,
     DEFAULT_CONFIG_PATH,
 )
@@ -53,7 +54,6 @@ PROVIDER_LABELS = {
 }
 APP_NAME = "AI Account Switcher"
 AUTO_SWITCH_COOLDOWN_SECONDS = 60
-USAGE_REFRESH_SECONDS = claude_rows.LIVE_INTERVAL_SECONDS
 
 
 def _on_main_thread(fn):
@@ -82,7 +82,9 @@ class ClaudeSwitcherApp(rumps.App):
         self._first_launch()
         self._rebuild_menu()
         self._fetch_all_usage()
-        self._auto_switch_timer = rumps.Timer(self._on_periodic_usage_refresh, USAGE_REFRESH_SECONDS)
+        refresh_seconds = load_settings(self.config_path).refresh_minutes * 60
+        self._claude_poller.live_interval = refresh_seconds
+        self._auto_switch_timer = rumps.Timer(self._on_periodic_usage_refresh, refresh_seconds)
         self._auto_switch_timer.start()
 
     def _first_launch(self):
@@ -247,6 +249,14 @@ class ClaudeSwitcherApp(rumps.App):
             auto_menu.add(item)
         settings_menu.add(auto_menu)
 
+        refresh_menu = rumps.MenuItem("Refresh every")
+        for minutes in REFRESH_MINUTES_CHOICES:
+            item = rumps.MenuItem(f"{minutes} minutes", callback=self._on_choose_refresh_minutes)
+            item._minutes = minutes
+            item.state = 1 if settings.refresh_minutes == minutes else 0
+            refresh_menu.add(item)
+        settings_menu.add(refresh_menu)
+
         for title, name in (
             ("Auto-start 5h window (Claude)", "auto_start_window"),
             ("Show notifications", "notifications"),
@@ -256,6 +266,17 @@ class ClaudeSwitcherApp(rumps.App):
             item.state = 1 if getattr(settings, name) else 0
             settings_menu.add(item)
         self.menu.add(settings_menu)
+
+    def _on_choose_refresh_minutes(self, sender):
+        update_settings(self.config_path, refresh_minutes=sender._minutes)
+        seconds = sender._minutes * 60
+        self._claude_poller.live_interval = seconds
+        # rumps ignores a new interval on a running timer started less than one interval
+        # ago, so restart it explicitly (start() fires once right away).
+        self._auto_switch_timer.stop()
+        self._auto_switch_timer.interval = seconds
+        self._auto_switch_timer.start()
+        self._rebuild_menu()
 
     def _on_toggle_setting(self, sender):
         enabled = not getattr(load_settings(self.config_path), sender._setting)
