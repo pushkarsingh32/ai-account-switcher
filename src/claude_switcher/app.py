@@ -465,9 +465,7 @@ class ClaudeSwitcherApp(rumps.App):
 
     def _update_title(self):
         """Show the live Claude account's 5-hour usage next to the menu bar icon."""
-        state = getattr(self, "_title_state", None)
-        window = next((w for w in state.windows if w.label == "5h"), None) if state else None
-        self.title = f"{window.percent:.0f}%" if window else ""
+        self.title = claude_rows.menu_bar_title(getattr(self, "_title_state", None))
 
     def _fetch_usage_state(self, account, active_account) -> UsageState:
         try:

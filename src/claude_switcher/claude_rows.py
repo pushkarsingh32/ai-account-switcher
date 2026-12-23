@@ -51,6 +51,18 @@ def _usage_fields(usage: dict) -> dict:
     return {key: usage[key] for key in ("five_hour", "seven_day") if isinstance(usage.get(key), dict)}
 
 
+def menu_bar_title(state: UsageState | None) -> str:
+    """Text next to the menu bar icon for the live account.
+
+    '49%' live, '~49%' last known (rate limited or offline), '--%' when there is no
+    number yet, so the icon never looks broken.
+    """
+    window = next((w for w in state.windows if w.label == "5h"), None) if state else None
+    if window is None:
+        return "--%" if state is not None else ""
+    return f"{'~' if state.stale else ''}{window.percent:.0f}%"
+
+
 def _format_wait(seconds: float) -> str:
     minutes = max(1, int(seconds // 60))
     return f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
@@ -120,7 +132,7 @@ class UsagePoller:
         state = claude_usage_state(good[0]) if good else None
         if not state or not state.available:
             return UsageState(available=False, display=reason)
-        return replace(state, display=f"{state.display} (as of {_as_of(good[1], self._clock())})")
+        return replace(state, display=f"{state.display} (as of {_as_of(good[1], self._clock())})", stale=True)
 
     def _poll(self, account, is_live, auto_start, may_send_hello) -> UsageState:
         now = self._clock()
