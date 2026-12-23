@@ -8,6 +8,10 @@ from pathlib import Path
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "claude-switcher" / "accounts.json"
 CONFIG_VERSION = 2
 DEFAULT_PROVIDERS = ("claude", "codex")
+# Background refresh of the active account. Below 2 minutes Anthropic's usage
+# endpoint starts answering 429 (seen 2026-12-23), so 2 is the floor.
+REFRESH_MINUTES_CHOICES = (2, 3, 4, 5)
+DEFAULT_REFRESH_MINUTES = 5
 
 
 @dataclass
@@ -31,6 +35,7 @@ class AppSettings:
     auto_start_window: bool = False
     # Routine notifications (switched, added, removed). Problem alerts always show.
     notifications: bool = True
+    refresh_minutes: int = DEFAULT_REFRESH_MINUTES
 
 
 def _default_settings_dict() -> dict:
@@ -86,7 +91,16 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
         auto_switch_threshold=threshold,
         auto_start_window=bool(data.get("auto_start_window", defaults.auto_start_window)),
         notifications=bool(data.get("notifications", defaults.notifications)),
+        refresh_minutes=_valid_refresh_minutes(data.get("refresh_minutes")) or DEFAULT_REFRESH_MINUTES,
     )
+
+
+def _valid_refresh_minutes(value) -> int | None:
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return None
+    return minutes if minutes in REFRESH_MINUTES_CHOICES else None
 
 
 def load_accounts(path: Path = DEFAULT_CONFIG_PATH) -> list[AccountInfo]:
@@ -171,13 +185,19 @@ def save_settings(settings: AppSettings, path: Path = DEFAULT_CONFIG_PATH) -> No
     _write_config_data(data, path)
 
 
-def update_settings(path: Path = DEFAULT_CONFIG_PATH, **changes: bool) -> AppSettings:
-    """Change on/off settings by name (e.g. notifications=False) and save them."""
+def update_settings(path: Path = DEFAULT_CONFIG_PATH, **changes) -> AppSettings:
+    """Change settings by name (e.g. notifications=False, refresh_minutes=3) and save them."""
     settings = load_settings(path)
     for name, value in changes.items():
-        if name not in AppSettings.__dataclass_fields__ or name == "auto_switch":
+        if name not in AppSettings.__dataclass_fields__ or name in ("auto_switch", "auto_switch_threshold"):
             raise ValueError(f"Unknown setting: {name}")
-        setattr(settings, name, bool(value))
+        if name == "refresh_minutes":
+            minutes = _valid_refresh_minutes(value)
+            if minutes is None:
+                raise ValueError(f"refresh_minutes must be one of {REFRESH_MINUTES_CHOICES}")
+            settings.refresh_minutes = minutes
+        else:
+            setattr(settings, name, bool(value))
     save_settings(settings, path)
     return settings
 

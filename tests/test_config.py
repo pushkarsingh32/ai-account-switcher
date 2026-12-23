@@ -199,3 +199,25 @@ class TestSettings:
         set_auto_switch_enabled("claude", True, path)
         save_accounts([AccountInfo("a@test.com", "pro", "", True, "u")], path)
         assert is_auto_switch_enabled("claude", path) is True
+
+
+def test_refresh_minutes_default_and_validation(tmp_path):
+    from claude_switcher.config import REFRESH_MINUTES_CHOICES, load_settings, update_settings
+    path = tmp_path / "accounts.json"
+    assert load_settings(path).refresh_minutes == 5
+    assert update_settings(path, refresh_minutes=2).refresh_minutes == 2
+    assert load_settings(path).refresh_minutes == 2
+    assert REFRESH_MINUTES_CHOICES == (2, 3, 4, 5)
+    try:
+        update_settings(path, refresh_minutes=1)
+        assert False, "1 minute must be refused"
+    except ValueError:
+        pass
+
+
+def test_bad_stored_refresh_minutes_falls_back_to_default(tmp_path):
+    import json
+    from claude_switcher.config import load_settings
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"version": 2, "settings": {"refresh_minutes": 0}, "accounts": []}))
+    assert load_settings(path).refresh_minutes == 5
