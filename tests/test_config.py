@@ -221,3 +221,21 @@ def test_bad_stored_refresh_minutes_falls_back_to_default(tmp_path):
     path = tmp_path / "accounts.json"
     path.write_text(json.dumps({"version": 2, "settings": {"refresh_minutes": 0}, "accounts": []}))
     assert load_settings(path).refresh_minutes == 5
+
+
+def test_random_refresh_choice_is_stored(tmp_path):
+    from claude_switcher.config import REFRESH_RANDOM, load_settings, update_settings
+    path = tmp_path / "accounts.json"
+    assert update_settings(path, refresh_minutes=REFRESH_RANDOM).refresh_minutes == REFRESH_RANDOM
+    assert load_settings(path).refresh_minutes == REFRESH_RANDOM
+
+
+def test_next_refresh_delay():
+    import random
+    from claude_switcher.config import REFRESH_RANDOM, next_refresh_delay
+    assert next_refresh_delay(3) == 180
+    rng = random.Random(7)
+    delays = [next_refresh_delay(REFRESH_RANDOM, rng) for _ in range(200)]
+    assert all(120 <= d <= 300 for d in delays)
+    assert len({round(d) for d in delays}) > 50  # actually varies
+    assert next_refresh_delay("junk") == 300  # anything invalid uses the default

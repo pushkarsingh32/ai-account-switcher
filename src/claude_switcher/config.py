@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
@@ -12,6 +13,8 @@ DEFAULT_PROVIDERS = ("claude", "codex")
 # endpoint starts answering 429 (seen 2026-12-23), so 2 is the floor.
 REFRESH_MINUTES_CHOICES = (2, 3, 4, 5)
 DEFAULT_REFRESH_MINUTES = 5
+# Wait a different random time, within the range above, before each refresh.
+REFRESH_RANDOM = "random"
 
 
 @dataclass
@@ -35,7 +38,7 @@ class AppSettings:
     auto_start_window: bool = False
     # Routine notifications (switched, added, removed). Problem alerts always show.
     notifications: bool = True
-    refresh_minutes: int = DEFAULT_REFRESH_MINUTES
+    refresh_minutes: int | str = DEFAULT_REFRESH_MINUTES  # a REFRESH_MINUTES_CHOICES value or REFRESH_RANDOM
 
 
 def _default_settings_dict() -> dict:
@@ -95,7 +98,9 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
     )
 
 
-def _valid_refresh_minutes(value) -> int | None:
+def _valid_refresh_minutes(value) -> int | str | None:
+    if value == REFRESH_RANDOM:
+        return REFRESH_RANDOM
     try:
         minutes = int(value)
     except (TypeError, ValueError):
@@ -194,7 +199,7 @@ def update_settings(path: Path = DEFAULT_CONFIG_PATH, **changes) -> AppSettings:
         if name == "refresh_minutes":
             minutes = _valid_refresh_minutes(value)
             if minutes is None:
-                raise ValueError(f"refresh_minutes must be one of {REFRESH_MINUTES_CHOICES}")
+                raise ValueError(f"refresh_minutes must be one of {REFRESH_MINUTES_CHOICES} or {REFRESH_RANDOM!r}")
             settings.refresh_minutes = minutes
         else:
             setattr(settings, name, bool(value))
@@ -215,3 +220,12 @@ def set_auto_switch_enabled(
     settings = load_settings(path)
     settings.auto_switch[provider] = bool(enabled)
     save_settings(settings, path)
+
+
+def next_refresh_delay(setting, rng: random.Random | None = None) -> float:
+    """Seconds until the next background refresh for a refresh_minutes setting."""
+    if setting == REFRESH_RANDOM:
+        low, high = min(REFRESH_MINUTES_CHOICES) * 60, max(REFRESH_MINUTES_CHOICES) * 60
+        return (rng or random).uniform(low, high)
+    minutes = _valid_refresh_minutes(setting)
+    return (minutes if isinstance(minutes, int) else DEFAULT_REFRESH_MINUTES) * 60
