@@ -1,0 +1,112 @@
+"""How an account is shown in the menu: short label, icon kind, hover text.
+
+Everything is derived from the account's own data (email domain, plan, org name),
+so it works for any user without configuration.
+"""
+
+import re
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from urllib.parse import urljoin
+
+from claude_switcher.config import AccountInfo
+
+# Free mailbox providers: an address here is a person, not a company.
+PUBLIC_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+    "icloud.com", "me.com", "mac.com", "yahoo.com", "ymail.com", "aol.com",
+    "proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.de", "gmx.net",
+    "yandex.com", "yandex.ru", "mail.ru", "zoho.com", "fastmail.com", "hey.com",
+    "tutanota.com", "tuta.io", "qq.com", "163.com", "126.com", "naver.com",
+})
+# Individual plans (Claude: free/pro/max; ChatGPT/Codex: free/plus/pro).
+PERSONAL_PLANS = frozenset({"free", "pro", "max", "plus"})
+
+
+@dataclass(frozen=True)
+class AccountRow:
+    email: str
+    provider: str
+    kind: str  # "personal" | "company"
+    label: str
+    tooltip: str
+    domain: str | None  # company domain to take the logo from
+
+
+def _domain(email: str) -> str:
+    return email.rsplit("@", 1)[-1].lower()
+
+
+def _is_personal(account: AccountInfo) -> bool:
+    return _domain(account.email) in PUBLIC_MAIL_DOMAINS or (
+        (account.subscription_type or "").lower() in PERSONAL_PLANS
+    )
+
+
+def _company_name(account: AccountInfo) -> str:
+    org = (account.org_name or "").strip()
+    if org and "@" not in org:
+        return re.sub(r"[-_]+", " ", org)
+    return _domain(account.email).split(".")[0].capitalize()
+
+
+def account_rows(accounts: list[AccountInfo]) -> list[AccountRow]:
+    """Build display rows; rows that would share a label get the email's local part."""
+    base = []
+    for account in accounts:
+        kind = "personal" if _is_personal(account) else "company"
+        name = "Personal" if kind == "personal" else _company_name(account)
+        base.append((account, kind, name))
+
+    rows = []
+    for account, kind, name in base:
+        clashes = sum(1 for other in base if other[0].provider == account.provider and other[2] == name)
+        local = account.email.split("@", 1)[0]
+        shown = f"{name} · {local}" if clashes > 1 else name
+        plan = account.subscription_type or "unknown"
+        tooltip_parts = [account.email, f"Plan: {plan}"]
+        if account.org_name and "@" not in account.org_name:
+            tooltip_parts.append(f"Org: {account.org_name}")
+        rows.append(AccountRow(
+            email=account.email,
+            provider=account.provider,
+            kind=kind,
+            label=f"{shown} ({plan})",
+            tooltip="\n".join(tooltip_parts),
+            domain=None if kind == "personal" else _domain(account.email),
+        ))
+    return rows
+
+
+class _IconLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "link":
+            return
+        attr = dict(attrs)
+        rel = (attr.get("rel") or "").lower()
+        href = attr.get("href")
+        if not href or "icon" not in rel or "mask-icon" in rel:
+            return
+        if href.lower().endswith(".svg"):
+            return  # NSImage on macOS 12 cannot render SVG
+        size = 180 if "apple-touch-icon" in rel else 0
+        match = re.match(r"(\d+)x\d+", attr.get("sizes") or "")
+        if match:
+            size = int(match.group(1))
+        self.links.append((size, href))
+
+
+def logo_candidates_from_html(html: str, base_url: str) -> list[str]:
+    """Icon URLs declared by a homepage, largest first, then /favicon.ico."""
+    parser = _IconLinks()
+    try:
+        parser.feed(html)
+    except Exception:
+        pass
+    ordered = [urljoin(base_url, href) for _, href in sorted(parser.links, key=lambda x: -x[0])]
+    ordered.append(urljoin(base_url, "/favicon.ico"))
+    return list(dict.fromkeys(ordered))
