@@ -240,7 +240,7 @@ def reconcile_live_account(config_path: Path = DEFAULT_CONFIG_PATH) -> AccountIn
     if is_usable_credentials(creds) and keychain.read_credentials(service) != creds:
         keychain.write_credentials(service, live.keychain_account, creds)
     current_oauth = _read_oauth_account()
-    if current_oauth and current_oauth.get("emailAddress") == live.email:
+    if current_oauth and current_oauth.get("emailAddress") == live.email and current_oauth != live.oauth_account:
         live.oauth_account = current_oauth
         add_account(live, config_path)
     if not live.active:
