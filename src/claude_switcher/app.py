@@ -51,7 +51,7 @@ PROVIDER_LABELS = {
 }
 APP_NAME = "AI Account Switcher"
 AUTO_SWITCH_COOLDOWN_SECONDS = 60
-USAGE_REFRESH_SECONDS = 120
+USAGE_REFRESH_SECONDS = claude_rows.LIVE_INTERVAL_SECONDS
 
 
 def _on_main_thread(fn):
@@ -71,6 +71,7 @@ class ClaudeSwitcherApp(rumps.App):
         self._refresh_in_progress = False
         self._switch_in_progress: set[str] = set()
         self._last_hello: dict[str, float] = {}
+        self._claude_poller = claude_rows.UsagePoller()
         self._first_launch()
         self._rebuild_menu()
         self._fetch_all_usage()
@@ -259,6 +260,7 @@ class ClaudeSwitcherApp(rumps.App):
                         message=email,
                     )
                 self._rebuild_menu()
+                self._claude_poller.poll_now()
                 self._fetch_all_usage()
 
             _on_main_thread(_finish)
@@ -368,7 +370,7 @@ class ClaudeSwitcherApp(rumps.App):
                 # The live login can change outside the app (/login in Claude Code), so
                 # all_rows works out who is live from the Keychain before reading usage.
                 settings = load_settings(self.config_path)
-                claude_live, claude_states = claude_rows.all_rows(
+                claude_live, claude_states = self._claude_poller.all_rows(
                     self.config_path, settings.auto_start_window, self._may_send_hello
                 )
                 after = get_active_account(self.config_path, provider="claude")
@@ -510,6 +512,7 @@ class ClaudeSwitcherApp(rumps.App):
 
     def _on_refresh_usage(self, _):
         """Refresh usage data for all accounts."""
+        self._claude_poller.poll_now()
         self._fetch_all_usage()
 
     def _on_periodic_usage_refresh(self, _):

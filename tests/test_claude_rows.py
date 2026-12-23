@@ -47,3 +47,83 @@ def test_each_row_shows_its_own_account(three_accounts):
     assert states["a@x.com"].windows[0].percent == 63.0
     assert states["b@x.com"].windows[0].percent == 34.0
     assert states["c@x.com"].windows[0].percent == 10.0
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_rate_limit_keeps_last_numbers_and_waits_retry_after(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+
+    def limited_for_c(token):
+        calls.append(token)
+        if token == "saved-c" and len([t for t in calls if t == "saved-c"]) > 1:
+            return {"error": {"code": "rate_limited", "retry_after": 3600.0}}
+        return fake_request(token)
+
+    with patch.object(usage, "_request_usage", side_effect=limited_for_c):
+        _, first = poller.all_rows(config)
+        assert first["c@x.com"].windows[0].percent == 10.0
+
+        clock.now += claude_rows.SAVED_INTERVAL_SECONDS + 1
+        _, second = poller.all_rows(config)
+        # 429: still shows the last real numbers, marked as stale
+        assert second["c@x.com"].windows[0].percent == 10.0
+        assert "as of" in second["c@x.com"].display
+
+        c_calls = calls.count("saved-c")
+        clock.now += claude_rows.SAVED_INTERVAL_SECONDS + 1  # 10 min later, still inside Retry-After
+        poller.all_rows(config)
+        assert calls.count("saved-c") == c_calls  # did not ask again
+
+        clock.now += 3600
+        poller.all_rows(config)
+        assert calls.count("saved-c") == c_calls + 1
+
+
+def test_saved_accounts_poll_less_often_than_live(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=lambda t: (calls.append(t), fake_request(t))[1]):
+        poller.all_rows(config)
+        clock.now += claude_rows.LIVE_INTERVAL_SECONDS + 1
+        poller.all_rows(config)
+    assert calls.count("live-b") == 2
+    assert calls.count("saved-a") == 1 and calls.count("saved-c") == 1
+
+
+def test_rate_limited_with_no_history_says_when(three_accounts):
+    config, _ = three_accounts
+    poller = claude_rows.UsagePoller(clock=Clock())
+    with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 1800.0}}):
+        _, states = poller.all_rows(config)
+    assert states["c@x.com"].display == "Rate limited by Anthropic, retry in 30m"
+
+
+def test_manual_refresh_does_not_bypass_retry_after(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+
+    def limited(token):
+        calls.append(token)
+        return {"error": {"code": "rate_limited", "retry_after": 3600.0}}
+
+    with patch.object(usage, "_request_usage", side_effect=limited):
+        poller.all_rows(config)
+        n = len(calls)
+        poller.poll_now()
+        clock.now += 5
+        poller.all_rows(config)
+    assert len(calls) == n
