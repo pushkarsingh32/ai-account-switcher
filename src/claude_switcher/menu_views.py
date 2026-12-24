@@ -2,17 +2,21 @@
 
 import objc
 from AppKit import (
+    NSBezierPath,
     NSButton,
     NSColor,
     NSFont,
+    NSFontAttributeName,
+    NSForegroundColorAttributeName,
     NSImage,
     NSMakeRect,
+    NSMakeSize,
     NSTextField,
     NSView,
     NSViewMinXMargin,
     NSViewWidthSizable,
 )
-from Foundation import NSObject
+from Foundation import NSAttributedString, NSObject
 
 HEADER_WIDTH = 280
 HEADER_HEIGHT = 22
@@ -96,3 +100,35 @@ def symbol(name: str, description: str):
     if image is not None:
         image.setTemplate_(True)
     return image
+
+
+AVATAR_SIZE = 16
+
+
+def letter_avatar(letter: str, rgb: tuple[float, float, float]):
+    """A filled circle with a white letter, redrawn at the screen's scale (sharp on Retina)."""
+
+    def draw(rect):
+        NSColor.colorWithSRGBRed_green_blue_alpha_(*rgb, 1.0).setFill()
+        NSBezierPath.bezierPathWithOvalInRect_(rect).fill()
+        attrs = {
+            NSFontAttributeName: NSFont.boldSystemFontOfSize_(rect.size.height * 0.56),
+            NSForegroundColorAttributeName: NSColor.whiteColor(),
+        }
+        text = NSAttributedString.alloc().initWithString_attributes_(letter, attrs)
+        size = text.size()
+        text.drawAtPoint_(((rect.size.width - size.width) / 2, (rect.size.height - size.height) / 2))
+        return True
+
+    return NSImage.imageWithSize_flipped_drawingHandler_(NSMakeSize(AVATAR_SIZE, AVATAR_SIZE), False, draw)
+
+
+def circular(image):
+    """Clip a photo to the same circle as the letter avatars."""
+
+    def draw(rect):
+        NSBezierPath.bezierPathWithOvalInRect_(rect).addClip()
+        image.drawInRect_(rect)
+        return True
+
+    return NSImage.imageWithSize_flipped_drawingHandler_(NSMakeSize(AVATAR_SIZE, AVATAR_SIZE), False, draw)

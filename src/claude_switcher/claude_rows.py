@@ -1,7 +1,5 @@
 """Decide where each Claude account's usage comes from, for the menu rows."""
 
-import json
-import os
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -9,6 +7,7 @@ from pathlib import Path
 
 from claude_switcher import warmup
 from claude_switcher.config import AccountInfo, AppSettings, DEFAULT_CONFIG_PATH, DEFAULT_REFRESH_MINUTES, load_accounts
+from claude_switcher.jsonfile import read_json_dict, write_private_json
 from claude_switcher.core import reconcile_live_account, saved_login_belongs_to_account
 from claude_switcher.usage import ERROR_LABELS, claude_usage_state, fetch_active_usage, fetch_usage_for_account
 from claude_switcher.usage_state import UsageState
@@ -21,6 +20,9 @@ LIVE_INTERVAL_SECONDS = DEFAULT_REFRESH_MINUTES * 60
 SAVED_INTERVAL_SECONDS = 600
 # Opening the menu refreshes numbers older than this, so frequent opens cannot flood the API.
 MENU_OPEN_MIN_AGE_SECONDS = 60
+# Hard floor per account for every path (timer, menu open, refresh button, relaunch).
+MIN_GAP_SECONDS = 60
+POLL_STATE_FILE = "poll_state.json"
 DEFAULT_BACKOFF_SECONDS = 900
 # Application Support, not Caches: macOS may clear Caches, and these numbers are what
 # the menu shows after a restart while Anthropic is rate limiting.
@@ -105,8 +107,10 @@ class UsagePoller:
         self._last_good: dict[str, tuple[dict, float]] = self._load()
         self._last_shown: dict[str, UsageState] = {}
         self._next_poll: dict[str, float] = {}
+        # Both survive a restart (POLL_STATE_FILE), so relaunching never re-asks too soon.
         self._retry_until: dict[str, float] = {}  # from Anthropic's Retry-After; never cleared early
         self._last_polled: dict[str, float] = {}
+        self._load_poll_state()
 
     def refresh_stale(self, min_age: float = MENU_OPEN_MIN_AGE_SECONDS) -> None:
         """On menu open: make numbers older than min_age due now. Retry-After still holds."""
@@ -117,31 +121,61 @@ class UsagePoller:
         """Skip the normal intervals on the next refresh (manual refresh, switch). Retry-After still holds."""
         self._next_poll.clear()
 
+    def _poll_state_path(self) -> Path | None:
+        return self._store_path.with_name(POLL_STATE_FILE) if self._store_path else None
+
     def _load(self) -> dict[str, tuple[dict, float]]:
         if not self._store_path:
             return {}
-        try:
-            data = json.loads(self._store_path.read_text(encoding="utf-8"))
-            return {
-                email: (entry["usage"], float(entry["at"]))
-                for email, entry in data.items()
-                if isinstance(entry, dict) and isinstance(entry.get("usage"), dict)
-            }
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            return {}
+        good = {}
+        for email, entry in read_json_dict(self._store_path).items():
+            try:
+                if isinstance(entry.get("usage"), dict):
+                    good[email] = (entry["usage"], float(entry["at"]))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+        return good
+
+    def _load_poll_state(self) -> None:
+        path = self._poll_state_path()
+        for email, entry in (read_json_dict(path) if path else {}).items():
+            try:
+                self._last_polled[email] = float(entry["polled"])
+                self._retry_until[email] = float(entry.get("retry_until", 0))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
 
     def _save(self) -> None:
+        """Persist last numbers and request timing; never break a refresh over it."""
         if not self._store_path:
             return
+        usage = {email: {"usage": u, "at": at} for email, (u, at) in self._last_good.items()}
+        timing = {
+            email: {"polled": polled, "retry_until": self._retry_until.get(email, 0)}
+            for email, polled in self._last_polled.items()
+        }
         try:
-            self._store_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp = self._store_path.with_name(self._store_path.name + ".tmp")
-            payload = {email: {"usage": usage, "at": at} for email, (usage, at) in self._last_good.items()}
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self._store_path)
+            write_private_json(self._store_path, usage)
+            write_private_json(self._poll_state_path(), timing)
         except OSError:
-            pass  # showing stale numbers is a nicety; never break a refresh over it
+            pass
+
+    def _wait_until(self, email: str) -> float:
+        """Earliest time this account may be asked again: the normal interval, Anthropic's
+        Retry-After, and never sooner than MIN_GAP after the last request, whoever asks."""
+        return max(
+            self._next_poll.get(email, 0),
+            self._retry_until.get(email, 0),
+            self._last_polled.get(email, 0) + MIN_GAP_SECONDS,
+        )
+
+    def _waiting_state(self, email: str, now: float) -> UsageState:
+        """What to show for an account that is not asked this time."""
+        if now < self._retry_until.get(email, 0):
+            return self._rate_limited_state(email, now)
+        if email in self._last_shown:
+            return self._last_shown[email]
+        return self._stale(email, "Usage unavailable")  # just relaunched: saved numbers
 
     def _rate_limited_state(self, email: str, now: float) -> UsageState:
         """Built from the stored deadline each time, so the countdown moves."""
@@ -176,7 +210,6 @@ class UsagePoller:
         state = claude_usage_state(usage)
         if state.available:
             self._last_good[email] = (_usage_fields(usage), now)
-            self._save()
             return state
         if isinstance(error, dict) and error.get("code") == "offline":
             return self._stale(email, state.display)
@@ -195,21 +228,23 @@ class UsagePoller:
             live = None
         states = {}
         now = self._clock()
+        asked = False
         for account in load_accounts(config_path):
             if account.provider != "claude":
                 continue
             email = account.email
             is_live = bool(live) and email == live.email
-            wait_until = max(self._next_poll.get(email, 0), self._retry_until.get(email, 0))
-            if email in self._last_shown and now < wait_until:
-                limited = now < self._retry_until.get(email, 0)
-                states[email] = self._rate_limited_state(email, now) if limited else self._last_shown[email]
+            if now < self._wait_until(email):
+                states[email] = self._waiting_state(email, now)
                 continue
             try:
                 states[email] = self._poll(account, is_live, auto_start, may_send_hello)
             except Exception:
                 states[email] = UsageState(available=False, display="Usage unavailable")
             self._last_shown[email] = states[email]
+            asked = True
+        if asked:
+            self._save()  # once per refresh, after 429s too, so a relaunch honours them
         return live, states
 
 
