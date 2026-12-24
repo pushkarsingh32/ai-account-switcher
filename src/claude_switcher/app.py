@@ -77,6 +77,7 @@ class ClaudeSwitcherApp(rumps.App):
         self._refresh_in_progress = False
         self._switch_in_progress: set[str] = set()
         self._last_hello: dict[str, float] = {}
+        self._codex_last_asked: dict[str, float] = {}
         self._claude_poller = claude_rows.UsagePoller(store_path=claude_rows.LAST_USAGE_PATH)
         self._logo_fetching: set[str] = set()
         self._last_fetch_started = 0.0
@@ -498,7 +499,7 @@ class ClaudeSwitcherApp(rumps.App):
                         if state is None:
                             continue
                     else:
-                        state = self._fetch_usage_state(account, codex_active)
+                        state = self._codex_state(account, codex_active)
                     key = account_key(account)
                     self._usage_state_cache[key] = state
                     self._usage_cache[key] = state.display
@@ -539,18 +540,22 @@ class ClaudeSwitcherApp(rumps.App):
             getattr(self, "_title_state", None), row.name if row else None, load_settings(self.config_path)
         )
 
-    def _fetch_usage_state(self, account, active_account) -> UsageState:
+    def _codex_state(self, account, active_account) -> UsageState:
+        """Codex usage, asked at most once per MIN_GAP_SECONDS per account."""
+        now = time.time()
+        cached = self._usage_state_cache.get(account_key(account))
+        if cached and now - self._codex_last_asked.get(account.email, 0) < claude_rows.MIN_GAP_SECONDS:
+            return cached
+        self._codex_last_asked[account.email] = now
         try:
-            if account.provider == "codex":
-                usage = (
-                    fetch_active_codex_usage()
-                    if active_account and active_account.email == account.email
-                    else fetch_codex_usage_for_account(account.email)
-                )
-                return codex_usage_state(usage)
+            usage = (
+                fetch_active_codex_usage()
+                if active_account and active_account.email == account.email
+                else fetch_codex_usage_for_account(account.email)
+            )
+            return codex_usage_state(usage)
         except Exception:
-            pass
-        return UsageState(available=False, display="Usage unavailable")
+            return UsageState(available=False, display="Usage unavailable")
 
     def _attempt_auto_switch(self, provider: str) -> dict | None:
         settings = load_settings(self.config_path)
