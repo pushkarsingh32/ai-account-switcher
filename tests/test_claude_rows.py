@@ -318,3 +318,35 @@ def test_relaunch_within_a_minute_does_not_request_again(three_accounts, tmp_pat
         _, states = claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
     assert calls == []
     assert states["b@x.com"].available and states["b@x.com"].stale  # saved numbers shown
+
+
+def test_saved_timing_from_a_wrong_clock_cannot_block_for_long(three_accounts, tmp_path):
+    import json
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    clock = Clock()
+    far = clock.now + 30 * 86400  # written while the clock was a month ahead
+    (tmp_path / claude_rows.POLL_STATE_FILE).write_text(json.dumps(
+        {"b@x.com": {"polled": far, "retry_until": far}, "a@x.com": {"polled": "junk"}, "c@x.com": 5}
+    ))
+    poller = claude_rows.UsagePoller(clock=clock, store_path=store)
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        poller.all_rows(config)
+        assert "live-b" not in calls  # still honours a recent-looking limit...
+        clock.now += claude_rows.MAX_SAVED_WAIT_SECONDS + 1
+        poller.all_rows(config)
+    assert "live-b" in calls  # ...but never longer than the cap
+    assert "saved-a" in calls and "saved-c" in calls  # malformed entries ignored
+
+
+def test_removed_accounts_are_pruned_from_saved_timing(three_accounts, tmp_path):
+    import json
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    (tmp_path / claude_rows.POLL_STATE_FILE).write_text(json.dumps({"gone@x.com": {"polled": 1.0}}))
+    with patch.object(usage, "_request_usage", side_effect=fake_request):
+        claude_rows.UsagePoller(clock=Clock(), store_path=store).all_rows(config)
+    saved = json.loads((tmp_path / claude_rows.POLL_STATE_FILE).read_text())
+    assert "gone@x.com" not in saved and "b@x.com" in saved
+    assert oct((tmp_path / claude_rows.POLL_STATE_FILE).stat().st_mode & 0o777) == "0o600"

@@ -22,6 +22,8 @@ SAVED_INTERVAL_SECONDS = 600
 MENU_OPEN_MIN_AGE_SECONDS = 60
 # Hard floor per account for every path (timer, menu open, refresh button, relaunch).
 MIN_GAP_SECONDS = 60
+# A saved Retry-After further ahead than this came from a wrong clock (longest seen: ~1 h).
+MAX_SAVED_WAIT_SECONDS = 2 * 3600
 POLL_STATE_FILE = "poll_state.json"
 DEFAULT_BACKOFF_SECONDS = 900
 # Application Support, not Caches: macOS may clear Caches, and these numbers are what
@@ -138,10 +140,13 @@ class UsagePoller:
 
     def _load_poll_state(self) -> None:
         path = self._poll_state_path()
+        now = self._clock()
         for email, entry in (read_json_dict(path) if path else {}).items():
             try:
-                self._last_polled[email] = float(entry["polled"])
-                self._retry_until[email] = float(entry.get("retry_until", 0))
+                polled, retry = float(entry["polled"]), float(entry.get("retry_until", 0))
+                # Clamp times from a clock that has since moved back.
+                self._last_polled[email] = min(polled, now)
+                self._retry_until[email] = min(retry, now + MAX_SAVED_WAIT_SECONDS)
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
 
@@ -159,6 +164,11 @@ class UsagePoller:
             write_private_json(self._poll_state_path(), timing)
         except OSError:
             pass
+
+    def _forget_removed(self, current: set[str]) -> None:
+        for per_account in (self._last_good, self._last_shown, self._next_poll, self._retry_until, self._last_polled):
+            for email in set(per_account) - current:
+                del per_account[email]
 
     def _wait_until(self, email: str) -> float:
         """Earliest time this account may be asked again: the normal interval, Anthropic's
@@ -201,7 +211,9 @@ class UsagePoller:
         usage = _fetch_with_warmup(account, is_live, auto_start, may_send_hello)
         error = (usage or {}).get("error") if isinstance(usage, dict) else None
         if isinstance(error, dict) and error.get("code") == "rate_limited":
-            wait = float(error.get("retry_after") or 0) or DEFAULT_BACKOFF_SECONDS
+            wait = float(error.get("retry_after") or 0)
+            if not wait > 0:  # missing, zero or invalid header
+                wait = DEFAULT_BACKOFF_SECONDS
             self._retry_until[email] = now + wait
             self._next_poll[email] = now + interval
             return self._rate_limited_state(email, now)
@@ -244,6 +256,7 @@ class UsagePoller:
             self._last_shown[email] = states[email]
             asked = True
         if asked:
+            self._forget_removed(set(states))
             self._save()  # once per refresh, after 429s too, so a relaunch honours them
         return live, states
 
