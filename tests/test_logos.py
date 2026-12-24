@@ -34,3 +34,11 @@ def test_invalid_domain_is_never_fetched(tmp_path):
         assert logos.needs_fetch("../../etc") is False
         assert logos.cached_logo("a/b.com") is None
     get.assert_not_called()
+
+
+def test_misses_recorded_by_older_builds_are_retried(tmp_path, monkeypatch):
+    # Builds before 0.5.7 could not verify HTTPS on Macs without Homebrew and cached
+    # every logo as a miss; those markers must not block a retry.
+    monkeypatch.setattr(logos, "CACHE_DIR", tmp_path)
+    (tmp_path / "example.com.none").write_text("")
+    assert logos.needs_fetch("example.com")

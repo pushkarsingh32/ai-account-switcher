@@ -39,6 +39,10 @@ class AppSettings:
     # Routine notifications (switched, added, removed). Problem alerts always show.
     notifications: bool = True
     refresh_minutes: int | str = DEFAULT_REFRESH_MINUTES  # a REFRESH_MINUTES_CHOICES value or REFRESH_RANDOM
+    # What the menu bar shows next to the icon for the active Claude account.
+    bar_account: bool = False
+    bar_session: bool = True
+    bar_weekly: bool = False
 
 
 def _default_settings_dict() -> dict:
@@ -95,6 +99,9 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
         auto_start_window=bool(data.get("auto_start_window", defaults.auto_start_window)),
         notifications=bool(data.get("notifications", defaults.notifications)),
         refresh_minutes=_valid_refresh_minutes(data.get("refresh_minutes")) or DEFAULT_REFRESH_MINUTES,
+        bar_account=bool(data.get("bar_account", defaults.bar_account)),
+        bar_session=bool(data.get("bar_session", defaults.bar_session)),
+        bar_weekly=bool(data.get("bar_weekly", defaults.bar_weekly)),
     )
 
 

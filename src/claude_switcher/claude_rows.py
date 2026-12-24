@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from claude_switcher import warmup
-from claude_switcher.config import AccountInfo, DEFAULT_CONFIG_PATH, DEFAULT_REFRESH_MINUTES, load_accounts
+from claude_switcher.config import AccountInfo, AppSettings, DEFAULT_CONFIG_PATH, DEFAULT_REFRESH_MINUTES, load_accounts
 from claude_switcher.core import reconcile_live_account, saved_login_belongs_to_account
 from claude_switcher.usage import ERROR_LABELS, claude_usage_state, fetch_active_usage, fetch_usage_for_account
 from claude_switcher.usage_state import UsageState
@@ -51,16 +51,36 @@ def _usage_fields(usage: dict) -> dict:
     return {key: usage[key] for key in ("five_hour", "seven_day") if isinstance(usage.get(key), dict)}
 
 
-def menu_bar_title(state: UsageState | None) -> str:
-    """Text next to the menu bar icon for the live account.
+BAR_NAME_MAX = 14
 
-    '49%' live, '~49%' last known (rate limited or offline), '--%' when there is no
-    number yet, so the icon never looks broken.
+
+def menu_bar_title(state: UsageState | None, name: str | None = None, settings: AppSettings | None = None) -> str:
+    """Text next to the menu bar icon for the live Claude account.
+
+    Parts are chosen in Settings -> Menu bar shows: account name, 5-hour usage,
+    weekly usage. '~49%' marks last known numbers (rate limited or offline) and
+    '--%' a number not read yet, so the icon never looks broken.
     """
-    window = next((w for w in state.windows if w.label == "5h"), None) if state else None
-    if window is None:
-        return "--%" if state is not None else ""
-    return f"{'~' if state.stale else ''}{window.percent:.0f}%"
+    if state is None:
+        return ""
+    settings = settings or AppSettings()
+    windows = {w.label: w for w in state.windows}
+
+    def percent(label: str) -> str:
+        window = windows.get(label)
+        if window is None:
+            return "--%"
+        return f"{'~' if state.stale else ''}{window.percent:.0f}%"
+
+    parts = []
+    if settings.bar_account and name:
+        parts.append(name if len(name) <= BAR_NAME_MAX else name[:BAR_NAME_MAX - 1].rstrip() + "\u2026")
+    both = settings.bar_session and settings.bar_weekly
+    if settings.bar_session:
+        parts.append(f"5h {percent('5h')}" if both else percent("5h"))
+    if settings.bar_weekly:
+        parts.append(f"7d {percent('7d')}")
+    return " \u00b7 ".join(parts)
 
 
 def _format_wait(seconds: float) -> str:

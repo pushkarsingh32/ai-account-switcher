@@ -8,6 +8,8 @@ import re
 import time
 import urllib.error
 import urllib.request
+
+from claude_switcher import net
 from pathlib import Path
 
 from claude_switcher.account_display import logo_candidates_from_html
@@ -27,7 +29,7 @@ def _get(url: str, limit: int) -> bytes | None:
         return None
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with net.urlopen(req, timeout=8) as resp:
             return resp.read(limit + 1)[:limit]
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return None
@@ -38,7 +40,8 @@ def _is_image(data: bytes | None) -> bool:
 
 
 def _paths(domain: str) -> tuple[Path, Path]:
-    return CACHE_DIR / f"{domain}.img", CACHE_DIR / f"{domain}.none"
+    # ".miss", not the older ".none": misses cached before 0.5.7 came from a TLS bug.
+    return CACHE_DIR / f"{domain}.img", CACHE_DIR / f"{domain}.miss"
 
 
 def cached_logo(domain: str | None) -> Path | None:

@@ -27,7 +27,7 @@ OPTIONS = {
         "LSMinimumSystemVersion": "12.0",
     },
     # Include our package + rumps and its dependencies
-    "packages": ["claude_switcher", "rumps"],
+    "packages": ["claude_switcher", "rumps", "certifi", "truststore"],
     "includes": ["objc", "Foundation", "AppKit"],
     "excludes": ["pytest", "_pytest", "pygments", "iniconfig", "pluggy", "setuptools.tests"],
     "resources": ["src/claude_switcher/resources"],
