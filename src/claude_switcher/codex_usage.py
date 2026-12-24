@@ -3,7 +3,9 @@
 import json
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from claude_switcher.net import urlopen
 
 from claude_switcher import keychain
 from claude_switcher.codex_core import (
@@ -70,7 +72,7 @@ def _fetch_codex_usage_once(creds_json: str) -> dict | None:
         req.add_header("Authorization", f"Bearer {token}")
         req.add_header("ChatGPT-Account-Id", account_id)
         req.add_header("Accept", "application/json")
-        req.add_header("User-Agent", "ai-account-switcher/0.5.6")
+        req.add_header("User-Agent", "ai-account-switcher/0.5.7")
 
         try:
             with urlopen(req, timeout=10) as resp:

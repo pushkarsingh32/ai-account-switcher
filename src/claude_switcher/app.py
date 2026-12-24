@@ -9,7 +9,7 @@ from AppKit import NSImage
 from Foundation import NSOperationQueue, NSMakeSize
 
 from claude_switcher import keychain, logos, menu_views
-from claude_switcher.account_display import account_rows
+from claude_switcher.account_display import account_rows, avatar_color, avatar_letter
 from claude_switcher.auto_switch import (
     account_key,
     choose_auto_switch_target,
@@ -214,7 +214,9 @@ class ClaudeSwitcherApp(rumps.App):
                 self.menu.add(usage_label)
 
     def _row_image(self, row):
-        """Company logo (cached), else a system symbol: person for personal, building for company."""
+        """Personal: Gravatar photo (opt-in) or a letter avatar. Company: logo, else a building."""
+        if row.kind == "personal":
+            return self._personal_image(row.email)
         path = logos.cached_logo(row.domain)
         image = NSImage.alloc().initWithContentsOfFile_(str(path)) if path else None
         if image is None:
@@ -225,23 +227,40 @@ class ClaudeSwitcherApp(rumps.App):
                 image.setTemplate_(True)
         if image is not None:
             image.setSize_(NSMakeSize(16, 16))
-        if row.domain and logos.needs_fetch(row.domain) and row.domain not in self._logo_fetching:
-            self._logo_fetching.add(row.domain)
-            threading.Thread(target=self._fetch_logo, args=(row.domain,), daemon=True).start()
+        if row.domain and logos.needs_fetch(row.domain):
+            self._fetch_image_in_background(row.domain, logos.fetch_logo)
         return image
 
-    def _fetch_logo(self, domain: str):
-        try:
-            found = logos.fetch_logo(domain)
-        except Exception:
-            found = None
+    def _personal_image(self, email: str):
+        if load_settings(self.config_path).profile_photos:
+            path = logos.cached_avatar(email)
+            photo = NSImage.alloc().initWithContentsOfFile_(str(path)) if path else None
+            if photo is not None:
+                return menu_views.circular(photo)
+            if logos.avatar_needs_fetch(email):
+                self._fetch_image_in_background(email, logos.fetch_avatar)
+        return menu_views.letter_avatar(avatar_letter(email), avatar_color(email))
 
-        def _finish():
-            self._logo_fetching.discard(domain)
-            if found:
-                self._rebuild_menu()
+    def _fetch_image_in_background(self, key: str, fetch):
+        """Run fetch(key) off the main thread once; rebuild the menu if an image arrived."""
+        if key in self._logo_fetching:
+            return
+        self._logo_fetching.add(key)
 
-        _on_main_thread(_finish)
+        def _work():
+            try:
+                found = fetch(key)
+            except Exception:
+                found = None
+
+            def _finish():
+                self._logo_fetching.discard(key)
+                if found:
+                    self._rebuild_menu()
+
+            _on_main_thread(_finish)
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _add_settings_menu(self):
         settings = load_settings(self.config_path)
@@ -254,6 +273,18 @@ class ClaudeSwitcherApp(rumps.App):
             item.state = 1 if settings.auto_switch.get(provider, False) else 0
             auto_menu.add(item)
         settings_menu.add(auto_menu)
+
+        bar_menu = rumps.MenuItem("Menu bar shows")
+        for title, name in (
+            ("Account name", "bar_account"),
+            ("5-hour usage", "bar_session"),
+            ("Weekly usage", "bar_weekly"),
+        ):
+            item = rumps.MenuItem(title, callback=self._on_toggle_setting)
+            item._setting = name
+            item.state = 1 if getattr(settings, name) else 0
+            bar_menu.add(item)
+        settings_menu.add(bar_menu)
 
         refresh_menu = rumps.MenuItem("Refresh every")
         for minutes in REFRESH_MINUTES_CHOICES:
@@ -272,6 +303,7 @@ class ClaudeSwitcherApp(rumps.App):
         for title, name in (
             ("Auto-start 5h window (Claude)", "auto_start_window"),
             ("Show notifications", "notifications"),
+            ("Profile photos (Gravatar)", "profile_photos"),
         ):
             item = rumps.MenuItem(title, callback=self._on_toggle_setting)
             item._setting = name
@@ -289,6 +321,10 @@ class ClaudeSwitcherApp(rumps.App):
         enabled = not getattr(load_settings(self.config_path), sender._setting)
         update_settings(self.config_path, **{sender._setting: enabled})
         sender.state = 1 if enabled else 0
+        if sender._setting.startswith("bar_"):
+            self._update_title()
+        elif sender._setting == "profile_photos":
+            self._rebuild_menu()
 
     def _notify(self, subtitle: str, message: str, important: bool = False):
         """Routine notifications obey the setting; problems (important=True) always show."""
@@ -495,8 +531,13 @@ class ClaudeSwitcherApp(rumps.App):
         return True
 
     def _update_title(self):
-        """Show the live Claude account's 5-hour usage next to the menu bar icon."""
-        self.title = claude_rows.menu_bar_title(getattr(self, "_title_state", None))
+        """Show the parts chosen in Settings -> Menu bar shows next to the icon."""
+        live = get_active_account(self.config_path, provider="claude")
+        # Only the live account, so no '· name' suffix that tells apart same-company rows.
+        row = account_rows([live])[0] if live else None
+        self.title = claude_rows.menu_bar_title(
+            getattr(self, "_title_state", None), row.name if row else None, load_settings(self.config_path)
+        )
 
     def _fetch_usage_state(self, account, active_account) -> UsageState:
         try:

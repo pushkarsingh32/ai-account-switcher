@@ -1,10 +1,11 @@
 """Account list persistence in ~/.config/claude-switcher/accounts.json."""
 
 import json
-import os
 import random
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
+
+from claude_switcher.jsonfile import write_private_json
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "claude-switcher" / "accounts.json"
 CONFIG_VERSION = 2
@@ -39,6 +40,12 @@ class AppSettings:
     # Routine notifications (switched, added, removed). Problem alerts always show.
     notifications: bool = True
     refresh_minutes: int | str = DEFAULT_REFRESH_MINUTES  # a REFRESH_MINUTES_CHOICES value or REFRESH_RANDOM
+    # What the menu bar shows next to the icon for the active Claude account.
+    bar_account: bool = False
+    bar_session: bool = True
+    bar_weekly: bool = False
+    # Personal accounts: look up a Gravatar photo (sends a SHA-256 hash of the email).
+    profile_photos: bool = False
 
 
 def _default_settings_dict() -> dict:
@@ -60,15 +67,10 @@ def _read_config_data(path: Path = DEFAULT_CONFIG_PATH) -> dict:
 
 def _write_config_data(data: dict, path: Path = DEFAULT_CONFIG_PATH) -> None:
     """Write raw config JSON with private file permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data.setdefault("version", CONFIG_VERSION)
     data.setdefault("settings", _default_settings_dict())
     data.setdefault("accounts", [])
-    # Write to a temp file and rename: a crash mid-write must not leave a half-written config.
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    write_private_json(path, data, indent=2)
 
 
 def _settings_from_dict(data: dict | None) -> AppSettings:
@@ -95,6 +97,10 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
         auto_start_window=bool(data.get("auto_start_window", defaults.auto_start_window)),
         notifications=bool(data.get("notifications", defaults.notifications)),
         refresh_minutes=_valid_refresh_minutes(data.get("refresh_minutes")) or DEFAULT_REFRESH_MINUTES,
+        bar_account=bool(data.get("bar_account", defaults.bar_account)),
+        bar_session=bool(data.get("bar_session", defaults.bar_session)),
+        bar_weekly=bool(data.get("bar_weekly", defaults.bar_weekly)),
+        profile_photos=bool(data.get("profile_photos", defaults.profile_photos)),
     )
 
 
