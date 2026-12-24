@@ -42,3 +42,22 @@ def test_misses_recorded_by_older_builds_are_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(logos, "CACHE_DIR", tmp_path)
     (tmp_path / "example.com.none").write_text("")
     assert logos.needs_fetch("example.com")
+
+
+def test_gravatar_sends_only_a_hash_and_caches(tmp_path):
+    import hashlib
+    email = "  Someone@Example.com "
+    digest = hashlib.sha256(b"someone@example.com").hexdigest()
+    with patch.object(logos, "CACHE_DIR", tmp_path), patch.object(logos, "_get", return_value=PNG) as get:
+        assert logos.fetch_avatar(email).read_bytes() == PNG
+        assert logos.cached_avatar(email) is not None
+        assert logos.avatar_needs_fetch(email) is False
+    url = get.call_args.args[0]
+    assert url == f"https://gravatar.com/avatar/{digest}?s=64&d=404"
+    assert "example" not in url.lower()
+
+
+def test_gravatar_miss_is_remembered(tmp_path):
+    with patch.object(logos, "CACHE_DIR", tmp_path), patch.object(logos, "_get", return_value=None):
+        assert logos.fetch_avatar("nobody@example.com") is None
+        assert logos.avatar_needs_fetch("nobody@example.com") is False

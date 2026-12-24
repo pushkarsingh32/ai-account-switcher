@@ -41,7 +41,11 @@ Open the menu bar icon to:
 - click any Claude or Codex account to make it active (the active one has a checkmark; hover a row for its email and plan)
 - **Add Account -> Claude Code** runs `claude auth login`; **Add Account -> Codex CLI** opens a Terminal with `codex login`
 - refresh usage with the button at the right of the section header (opening the menu also refreshes numbers older than a minute)
-- **Settings**: auto-switch at limit (per provider), refresh every 2, 3, 4 or 5 minutes, or a random 2-5 minutes each time (default 5), auto-start an idle 5-hour window, notifications on/off
+- **Settings**: auto-switch at limit (per provider), refresh every 2, 3, 4 or 5 minutes, or a random 2-5 minutes each time (default 5), auto-start an idle 5-hour window, notifications on/off, profile photos from Gravatar (off by default; only a SHA-256 hash of the email is sent)
+- **Menu bar shows**: pick any of account name, 5-hour usage, weekly usage (e.g. `Acme · 5h 49% · 7d 20%`); `~49%` marks last known numbers
+- **Personal accounts** get a letter avatar, company accounts their logo
+- **Polite to Anthropic's usage limit**: each account is asked at most once a minute, however often you open the menu or press refresh, and Anthropic's Retry-After is kept across restarts
+- **Works behind corporate proxies** (Zscaler and similar): HTTPS is verified with the macOS Keychain
 - **Remove Account** deletes a saved, inactive account from the Keychain
 
 After switching Claude, verify from any terminal:

@@ -265,3 +265,56 @@ def test_menu_bar_title_shortens_long_names():
     from claude_switcher.config import AppSettings
     out = claude_rows.menu_bar_title(_two_windows(), "International Business Machines", AppSettings(bar_account=True))
     assert out == "International… · 49%"
+
+
+def _counting(calls):
+    return lambda token: (calls.append(token), fake_request(token))[1]
+
+
+def test_refresh_spam_requests_each_account_at_most_once_a_minute(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        poller.all_rows(config)
+        first = len(calls)
+        for _ in range(5):  # clicking the refresh button over and over
+            clock.now += 10
+            poller.poll_now()
+            _, states = poller.all_rows(config)
+        assert len(calls) == first
+        assert states["b@x.com"].available  # numbers stay on screen meanwhile
+        clock.now += 11  # now 61 s after the first request
+        poller.poll_now()
+        poller.all_rows(config)
+    assert len(calls) == 2 * first
+
+
+def test_retry_after_survives_a_restart(three_accounts, tmp_path):
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    clock = Clock()
+    limited = {"error": {"code": "rate_limited", "retry_after": 1800.0}}
+    with patch.object(usage, "_request_usage", return_value=limited):
+        claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    clock.now += 600
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        _, states = claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    assert calls == []
+    assert "retry in 20m" in states["b@x.com"].display
+
+
+def test_relaunch_within_a_minute_does_not_request_again(three_accounts, tmp_path):
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    clock = Clock()
+    with patch.object(usage, "_request_usage", side_effect=fake_request):
+        claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    clock.now += 20
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        _, states = claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    assert calls == []
+    assert states["b@x.com"].available and states["b@x.com"].stale  # saved numbers shown

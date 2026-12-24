@@ -61,3 +61,13 @@ def test_logo_candidates_prefer_largest_declared_icon():
     assert "https://acme.io/favicon-16.png" in urls
     assert "https://acme.io/img/fav.ico" in urls
     assert urls[-1] == "https://acme.io/favicon.ico"
+
+
+def test_avatar_letter_and_stable_color():
+    from claude_switcher.account_display import AVATAR_COLORS, avatar_color, avatar_letter
+    assert avatar_letter("pushkar@gmail.com") == "P"
+    assert avatar_letter("_9lives@outlook.com") == "9"
+    assert avatar_letter("@weird") == "?"
+    assert avatar_color("a@b.com") == avatar_color("A@B.com ")  # same account, same color
+    assert avatar_color("a@b.com") in AVATAR_COLORS
+    assert len({avatar_color(f"user{i}@x.com") for i in range(40)}) > 3  # colors vary
