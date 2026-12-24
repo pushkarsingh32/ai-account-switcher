@@ -3,7 +3,9 @@
 import json
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from claude_switcher.net import urlopen
 
 from claude_switcher import keychain
 from claude_switcher.codex_core import (

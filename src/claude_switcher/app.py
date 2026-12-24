@@ -255,6 +255,18 @@ class ClaudeSwitcherApp(rumps.App):
             auto_menu.add(item)
         settings_menu.add(auto_menu)
 
+        bar_menu = rumps.MenuItem("Menu bar shows")
+        for title, name in (
+            ("Account name", "bar_account"),
+            ("5-hour usage", "bar_session"),
+            ("Weekly usage", "bar_weekly"),
+        ):
+            item = rumps.MenuItem(title, callback=self._on_toggle_setting)
+            item._setting = name
+            item.state = 1 if getattr(settings, name) else 0
+            bar_menu.add(item)
+        settings_menu.add(bar_menu)
+
         refresh_menu = rumps.MenuItem("Refresh every")
         for minutes in REFRESH_MINUTES_CHOICES:
             item = rumps.MenuItem(f"{minutes} minutes", callback=self._on_choose_refresh_minutes)
@@ -289,6 +301,8 @@ class ClaudeSwitcherApp(rumps.App):
         enabled = not getattr(load_settings(self.config_path), sender._setting)
         update_settings(self.config_path, **{sender._setting: enabled})
         sender.state = 1 if enabled else 0
+        if sender._setting.startswith("bar_"):
+            self._update_title()
 
     def _notify(self, subtitle: str, message: str, important: bool = False):
         """Routine notifications obey the setting; problems (important=True) always show."""
@@ -495,8 +509,13 @@ class ClaudeSwitcherApp(rumps.App):
         return True
 
     def _update_title(self):
-        """Show the live Claude account's 5-hour usage next to the menu bar icon."""
-        self.title = claude_rows.menu_bar_title(getattr(self, "_title_state", None))
+        """Show the parts chosen in Settings -> Menu bar shows next to the icon."""
+        live = get_active_account(self.config_path, provider="claude")
+        # Only the live account, so no '· name' suffix that tells apart same-company rows.
+        row = account_rows([live])[0] if live else None
+        self.title = claude_rows.menu_bar_title(
+            getattr(self, "_title_state", None), row.name if row else None, load_settings(self.config_path)
+        )
 
     def _fetch_usage_state(self, account, active_account) -> UsageState:
         try:

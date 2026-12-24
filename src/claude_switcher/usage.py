@@ -4,6 +4,8 @@ import json
 import time
 import urllib.error
 import urllib.request
+
+from claude_switcher import net
 from datetime import datetime, timezone
 
 from claude_switcher import keychain
@@ -63,7 +65,7 @@ def _request_usage(token: str) -> dict:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with net.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -99,7 +101,7 @@ def _post_refresh(refresh_token: str) -> dict | None:
         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with net.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 401):

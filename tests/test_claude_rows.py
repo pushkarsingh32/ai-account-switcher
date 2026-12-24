@@ -241,3 +241,27 @@ def test_live_interval_follows_setting(three_accounts):
         poller.all_rows(config)
     assert calls.count("live-b") == 2
     assert calls.count("saved-a") == 1  # saved accounts keep their own 10-minute interval
+
+
+def _two_windows(stale=False):
+    from claude_switcher.usage_state import UsageState, UsageWindow
+    return UsageState(True, "", (UsageWindow("5h", 49.0), UsageWindow("7d", 20.4)), stale=stale)
+
+
+def test_menu_bar_title_parts_are_optional():
+    from claude_switcher.config import AppSettings
+    title = claude_rows.menu_bar_title
+    state = _two_windows()
+    assert title(state, "Lyzr", AppSettings()) == "49%"  # default unchanged
+    assert title(state, "Lyzr", AppSettings(bar_account=True)) == "Lyzr · 49%"
+    assert title(state, "Lyzr", AppSettings(bar_session=False, bar_weekly=True)) == "7d 20%"
+    both = AppSettings(bar_account=True, bar_weekly=True)
+    assert title(state, "Lyzr", both) == "Lyzr · 5h 49% · 7d 20%"
+    assert title(_two_windows(stale=True), "Lyzr", both) == "Lyzr · 5h ~49% · 7d ~20%"
+    assert title(state, "Lyzr", AppSettings(bar_session=False)) == ""  # icon only
+
+
+def test_menu_bar_title_shortens_long_names():
+    from claude_switcher.config import AppSettings
+    out = claude_rows.menu_bar_title(_two_windows(), "International Business Machines", AppSettings(bar_account=True))
+    assert out == "International… · 49%"

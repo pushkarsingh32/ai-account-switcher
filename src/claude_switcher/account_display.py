@@ -28,7 +28,8 @@ class AccountRow:
     email: str
     provider: str
     kind: str  # "personal" | "company"
-    label: str
+    name: str  # short name, e.g. "Lyzr" or "Personal"
+    label: str  # name plus plan, e.g. "Lyzr (team)"
     tooltip: str
     domain: str | None  # company domain to take the logo from
 
@@ -71,6 +72,7 @@ def account_rows(accounts: list[AccountInfo]) -> list[AccountRow]:
             email=account.email,
             provider=account.provider,
             kind=kind,
+            name=shown,
             label=f"{shown} ({plan})",
             tooltip="\n".join(tooltip_parts),
             domain=None if kind == "personal" else _domain(account.email),
