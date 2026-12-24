@@ -241,3 +241,80 @@ def test_live_interval_follows_setting(three_accounts):
         poller.all_rows(config)
     assert calls.count("live-b") == 2
     assert calls.count("saved-a") == 1  # saved accounts keep their own 10-minute interval
+
+
+def _two_windows(stale=False):
+    from claude_switcher.usage_state import UsageState, UsageWindow
+    return UsageState(True, "", (UsageWindow("5h", 49.0), UsageWindow("7d", 20.4)), stale=stale)
+
+
+def test_menu_bar_title_parts_are_optional():
+    from claude_switcher.config import AppSettings
+    title = claude_rows.menu_bar_title
+    state = _two_windows()
+    assert title(state, "Lyzr", AppSettings()) == "49%"  # default unchanged
+    assert title(state, "Lyzr", AppSettings(bar_account=True)) == "Lyzr · 49%"
+    assert title(state, "Lyzr", AppSettings(bar_session=False, bar_weekly=True)) == "7d 20%"
+    both = AppSettings(bar_account=True, bar_weekly=True)
+    assert title(state, "Lyzr", both) == "Lyzr · 5h 49% · 7d 20%"
+    assert title(_two_windows(stale=True), "Lyzr", both) == "Lyzr · 5h ~49% · 7d ~20%"
+    assert title(state, "Lyzr", AppSettings(bar_session=False)) == ""  # icon only
+
+
+def test_menu_bar_title_shortens_long_names():
+    from claude_switcher.config import AppSettings
+    out = claude_rows.menu_bar_title(_two_windows(), "International Business Machines", AppSettings(bar_account=True))
+    assert out == "International… · 49%"
+
+
+def _counting(calls):
+    return lambda token: (calls.append(token), fake_request(token))[1]
+
+
+def test_refresh_spam_requests_each_account_at_most_once_a_minute(three_accounts):
+    config, _ = three_accounts
+    clock = Clock()
+    poller = claude_rows.UsagePoller(clock=clock)
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        poller.all_rows(config)
+        first = len(calls)
+        for _ in range(5):  # clicking the refresh button over and over
+            clock.now += 10
+            poller.poll_now()
+            _, states = poller.all_rows(config)
+        assert len(calls) == first
+        assert states["b@x.com"].available  # numbers stay on screen meanwhile
+        clock.now += 11  # now 61 s after the first request
+        poller.poll_now()
+        poller.all_rows(config)
+    assert len(calls) == 2 * first
+
+
+def test_retry_after_survives_a_restart(three_accounts, tmp_path):
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    clock = Clock()
+    limited = {"error": {"code": "rate_limited", "retry_after": 1800.0}}
+    with patch.object(usage, "_request_usage", return_value=limited):
+        claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    clock.now += 600
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        _, states = claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    assert calls == []
+    assert "retry in 20m" in states["b@x.com"].display
+
+
+def test_relaunch_within_a_minute_does_not_request_again(three_accounts, tmp_path):
+    config, _ = three_accounts
+    store = tmp_path / "last_usage.json"
+    clock = Clock()
+    with patch.object(usage, "_request_usage", side_effect=fake_request):
+        claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    clock.now += 20
+    calls = []
+    with patch.object(usage, "_request_usage", side_effect=_counting(calls)):
+        _, states = claude_rows.UsagePoller(clock=clock, store_path=store).all_rows(config)
+    assert calls == []
+    assert states["b@x.com"].available and states["b@x.com"].stale  # saved numbers shown

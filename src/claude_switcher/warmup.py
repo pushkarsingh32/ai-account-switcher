@@ -7,6 +7,8 @@ soon as the previous one ends means it also resets sooner.
 import json
 import urllib.error
 import urllib.request
+
+from claude_switcher import net
 from datetime import datetime, timezone
 
 from claude_switcher import keychain
@@ -59,7 +61,7 @@ def send_hello(token: str) -> bool:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with net.urlopen(req, timeout=30) as resp:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, TimeoutError, OSError):
         return False

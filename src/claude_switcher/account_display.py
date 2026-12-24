@@ -4,6 +4,7 @@ Everything is derived from the account's own data (email domain, plan, org name)
 so it works for any user without configuration.
 """
 
+import hashlib
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -28,7 +29,8 @@ class AccountRow:
     email: str
     provider: str
     kind: str  # "personal" | "company"
-    label: str
+    name: str  # short name, e.g. "Lyzr" or "Personal"
+    label: str  # name plus plan, e.g. "Lyzr (team)"
     tooltip: str
     domain: str | None  # company domain to take the logo from
 
@@ -71,6 +73,7 @@ def account_rows(accounts: list[AccountInfo]) -> list[AccountRow]:
             email=account.email,
             provider=account.provider,
             kind=kind,
+            name=shown,
             label=f"{shown} ({plan})",
             tooltip="\n".join(tooltip_parts),
             domain=None if kind == "personal" else _domain(account.email),
@@ -110,3 +113,23 @@ def logo_candidates_from_html(html: str, base_url: str) -> list[str]:
     ordered = [urljoin(base_url, href) for _, href in sorted(parser.links, key=lambda x: -x[0])]
     ordered.append(urljoin(base_url, "/favicon.ico"))
     return list(dict.fromkeys(ordered))
+
+
+# Letter avatars for personal accounts: muted system-like colors (RGB 0-1) that keep
+# white text readable in light and dark menus.
+AVATAR_COLORS = (
+    (0.86, 0.33, 0.30), (0.90, 0.55, 0.20), (0.30, 0.62, 0.36), (0.20, 0.55, 0.75),
+    (0.40, 0.42, 0.82), (0.62, 0.38, 0.75), (0.80, 0.35, 0.55), (0.45, 0.52, 0.58),
+)
+
+
+def avatar_letter(email: str) -> str:
+    """First letter or digit of the address's local part, upper-case; '?' if none."""
+    local = email.strip().split("@", 1)[0]
+    return next((c.upper() for c in local if c.isalnum()), "?")
+
+
+def avatar_color(email: str) -> tuple[float, float, float]:
+    """Same account, same color, across launches and Macs."""
+    digest = hashlib.sha256(email.strip().lower().encode()).digest()
+    return AVATAR_COLORS[digest[0] % len(AVATAR_COLORS)]
