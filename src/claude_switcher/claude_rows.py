@@ -40,13 +40,10 @@ def _as_of(at: float, now: float | None = None) -> str:
 
 def _fetch_with_warmup(account, is_live, auto_start, may_send_hello) -> dict | None:
     """Raw usage for one row: the live slot for the live account, its own backup otherwise."""
-    def fetch():
-        return fetch_active_usage() if is_live else fetch_usage_for_account(account.email)
-
-    usage = fetch()
+    usage = fetch_active_usage() if is_live else fetch_usage_for_account(account.email)
     if auto_start and warmup.window_idle(usage) and may_send_hello(account.email):
-        if warmup.start_window(account.email, is_live):
-            usage = fetch()
+        # No second request: the new window's numbers come with the next refresh.
+        warmup.start_window(account.email, is_live)
     return usage
 
 

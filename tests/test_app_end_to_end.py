@@ -29,6 +29,7 @@ class Web:
         self.log = []  # (time, account)
         self.limited = {}  # account -> Retry-After header
         self.offline = False
+        self.idle = False  # no 5-hour window running
         self.during_request = None
 
     def __call__(self, request, timeout=None, context=None):
@@ -48,6 +49,8 @@ class Web:
                 "five_hour": {"utilization": 34.0, "resets_at": "2099-01-01T00:00:00Z"},
                 "seven_day": {"utilization": 20.0, "resets_at": "2099-01-01T00:00:00Z"},
             }
+            if self.idle:
+                body["five_hour"] = None
         return io.BytesIO(json.dumps(body).encode())
 
     def count(self, who):
@@ -259,3 +262,18 @@ def test_removed_account_and_empty_config(world):
     world.kc.entries.clear()
     app = world.launch()
     assert app.title in ("", None)
+
+
+def test_auto_start_hello_does_not_add_a_second_usage_request(world):
+    update_settings(world.config, auto_start_window=True)
+    world.web.idle = True
+    with patch.object(warmup, "start_window", return_value=True) as hello:
+        app = world.launch()
+        assert hello.call_count == 3  # one per Claude account
+        spam(app)
+        assert hello.call_count == 3
+    assert {w: world.web.count(w) for w in "abc"} == dict.fromkeys("abc", 1)
+    world.web.idle = False
+    world.now.t += 61
+    app._on_refresh_usage(None)
+    assert app.title == "34%"  # the new window shows on the next refresh
