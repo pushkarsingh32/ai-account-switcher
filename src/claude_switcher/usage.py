@@ -9,7 +9,7 @@ from claude_switcher import net
 from datetime import datetime, timezone
 
 from claude_switcher import keychain
-from claude_switcher.usage_state import UsageState, UsageWindow
+from claude_switcher.usage_state import UsageState, UsageWindow, format_countdown
 
 USAGE_URL = "https://api.anthropic.com/oauth/usage"
 # Confirmed from the Claude Code binary (2.1.357) and a live invalid_grant probe.
@@ -211,29 +211,18 @@ def fetch_active_usage() -> dict | None:
     return usage
 
 
+def _reset_time(resets_at: str) -> float | None:
+    """Unix time of an ISO 8601 timestamp, or None if it cannot be read."""
+    try:
+        return datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
 def _format_reset_delta(resets_at: str) -> str:
     """Convert an ISO 8601 resets_at timestamp to a human-readable relative time."""
-    try:
-        cleaned = resets_at.replace("Z", "+00:00")
-        reset_dt = datetime.fromisoformat(cleaned)
-        now = datetime.now(timezone.utc)
-        diff = int((reset_dt - now).total_seconds())
-
-        if diff <= 0:
-            return "now"
-
-        days = diff // 86400
-        hours = (diff % 86400) // 3600
-        minutes = (diff % 3600) // 60
-
-        if days > 0:
-            return f"{days}d {hours}h"
-        elif hours > 0:
-            return f"{hours}h {minutes}m"
-        else:
-            return f"{minutes}m"
-    except (ValueError, TypeError, AttributeError):
-        return "?"
+    at = _reset_time(resets_at)
+    return "?" if at is None else format_countdown(at - datetime.now(timezone.utc).timestamp())
 
 
 def claude_usage_state(usage: dict | None) -> UsageState:
@@ -259,7 +248,7 @@ def claude_usage_state(usage: dict | None) -> UsageState:
         reset = _format_reset_delta(window["resets_at"]) if window.get("resets_at") else None
         reset_suffix = f" ({reset})" if reset else ""
         parts.append(f"{label} {percent:.0f}%{reset_suffix}")
-        windows.append(UsageWindow(label=label, percent=percent, resets_in=reset))
+        windows.append(UsageWindow(label, percent, reset, _reset_time(window.get("resets_at"))))
 
     if not parts:
         return UsageState(available=False, display="Usage unavailable")

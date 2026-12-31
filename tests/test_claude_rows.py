@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from dataclasses import replace
 
-from claude_switcher import claude_rows, core, usage
+from claude_switcher import claude_rows, core, menu_bar, usage
 from claude_switcher.config import AccountInfo, add_account
 
 from tests.test_live_account import FakeKeychain, LIVE, blob
@@ -208,15 +208,6 @@ def test_rate_limit_countdown_moves_while_waiting(three_accounts):
     assert later["c@x.com"].display.endswith("retry in 20m")
 
 
-def test_menu_bar_title_always_shows_something():
-    from claude_switcher.usage_state import UsageState, UsageWindow
-    live = UsageState(True, "5h 49%", (UsageWindow("5h", 49.0),))
-    assert claude_rows.menu_bar_title(live) == "49%"
-    assert claude_rows.menu_bar_title(replace(live, stale=True)) == "~49%"
-    assert claude_rows.menu_bar_title(UsageState(False, "Rate limited by Anthropic, retry in 12m")) == "--%"
-    assert claude_rows.menu_bar_title(None) == ""  # no Claude account at all
-
-
 def test_rate_limited_row_with_saved_numbers_is_marked_stale(three_accounts):
     config, _ = three_accounts
     clock = Clock()
@@ -226,7 +217,10 @@ def test_rate_limited_row_with_saved_numbers_is_marked_stale(three_accounts):
     clock.now += claude_rows.LIVE_INTERVAL_SECONDS + 1
     with patch.object(usage, "_request_usage", return_value={"error": {"code": "rate_limited", "retry_after": 600.0}}):
         live, states = poller.all_rows(config)
-    assert claude_rows.menu_bar_title(states[live.email]) == "~34%"
+    state = states[live.email]
+    assert menu_bar.bar_title(state) == "~34%"
+    assert state.stale and state.note == "Rate limited, retry in 10m"
+    assert state.read_at == clock.now - claude_rows.LIVE_INTERVAL_SECONDS - 1
 
 
 def test_live_interval_follows_setting(three_accounts):
@@ -241,30 +235,6 @@ def test_live_interval_follows_setting(three_accounts):
         poller.all_rows(config)
     assert calls.count("live-b") == 2
     assert calls.count("saved-a") == 1  # saved accounts keep their own 10-minute interval
-
-
-def _two_windows(stale=False):
-    from claude_switcher.usage_state import UsageState, UsageWindow
-    return UsageState(True, "", (UsageWindow("5h", 49.0), UsageWindow("7d", 20.4)), stale=stale)
-
-
-def test_menu_bar_title_parts_are_optional():
-    from claude_switcher.config import AppSettings
-    title = claude_rows.menu_bar_title
-    state = _two_windows()
-    assert title(state, "Acme", AppSettings()) == "49%"  # default unchanged
-    assert title(state, "Acme", AppSettings(bar_account=True)) == "Acme · 49%"
-    assert title(state, "Acme", AppSettings(bar_session=False, bar_weekly=True)) == "7d 20%"
-    both = AppSettings(bar_account=True, bar_weekly=True)
-    assert title(state, "Acme", both) == "Acme · 5h 49% · 7d 20%"
-    assert title(_two_windows(stale=True), "Acme", both) == "Acme · 5h ~49% · 7d ~20%"
-    assert title(state, "Acme", AppSettings(bar_session=False)) == ""  # icon only
-
-
-def test_menu_bar_title_shortens_long_names():
-    from claude_switcher.config import AppSettings
-    out = claude_rows.menu_bar_title(_two_windows(), "International Business Machines", AppSettings(bar_account=True))
-    assert out == "International… · 49%"
 
 
 def _counting(calls):

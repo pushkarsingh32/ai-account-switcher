@@ -16,10 +16,12 @@ This is a fork of [Symbioose/claude-account-switcher](https://github.com/Symbioo
 - **Correct usage per account.** The live Claude Code login can change outside the app (`/login`, `claude auth login`). The app now identifies the live account from its Keychain token (`accountUuid`) on every refresh instead of trusting its own "active" flag. Before, it showed the live account's usage under another account's name.
 - **No more overwritten logins.** Switching used to save the live tokens into the account the config believed was active, which could overwrite another account's saved login. The live tokens now go to their real owner, logged-out (blank) tokens are never saved, and switching to a saved login that belongs to another account is refused.
 - **Saved accounts stay fresh.** Claude access tokens last a few hours. Saved, non-active accounts are now refreshed with their refresh token (the live login is never touched, since Claude Code manages it).
-- **Clear status labels:** `Login required`, `Rate limited`, `Offline`, or "Saved login is another account's" instead of one generic "unavailable".
-- **Short account labels.** Each row shows the company name and logo (or "Personal" with a person icon) instead of the full email; hover a row to see the email, plan and org. Labels come from each account's own data (email domain, plan, org name), so nothing is configured per user. Logos are fetched from the company's own website and cached for a week; only if that site has no usable icon is the domain (never the email) sent to Google's favicon service.
-- **5h usage in the menu bar** next to the icon, a refresh button on the section header, and a Settings menu (auto-switch, auto-start 5h window, notifications on/off; problem alerts always show).
-- **Polite polling.** Anthropic's usage endpoint rate-limits each account strictly (a 429 can mean an hour's wait). The active account refreshes every 2 minutes, saved accounts every 10, `Retry-After` is always honoured, and the last real numbers stay on screen marked "as of HH:MM".
+- **Clear status labels:** `Login required`, `Rate limited, retry in 34m`, `Offline` or "Wrong saved login" on the card, instead of one generic "unavailable".
+- **Account cards.** Each account is a card with its logo, name, plan, a bar for the 5-hour and the weekly window, and the time until each resets. Hover a card to see the email, plan, org and exact reset times. Names come from each account's own data (email domain, plan, org name), so nothing is configured per user. Logos are fetched from the company's own website and cached for a week; only if that site has no usable icon is the domain (never the email) sent to Google's favicon service.
+- **Near-limit suggestion.** When the active account passes 85%, the menu offers a one-click switch to the account with the most room.
+- **Nothing jumps.** Switching updates the cards in place: rows keep their order and size, and the menu bar item keeps room for your longest account name.
+- **Usage in the menu bar** next to the icon, a refresh button on the section header, and a Settings menu.
+- **Polite polling.** Anthropic's usage endpoint rate-limits each account strictly (a 429 can mean an hour's wait). The active account refreshes every 5 minutes by default (2 to 5, your choice), saved accounts every 10, `Retry-After` is always honoured, and the last real numbers stay on screen marked `~` with their age.
 - **Optional: auto-start the 5-hour window.** Claude's 5-hour window starts at your first message. When enabled, the app sends a 1-token message (`hi`, Claude Haiku) from an account whose window is idle, so the next window starts and resets sooner. This sends a real message through your subscription login and counts a tiny amount of usage. It is **off by default**, and runs at most once per account every 15 minutes.
 
 Saved accounts, Keychain entries (`claude-switcher:*`, `codex-switcher:*`) and the config path are the same as upstream, so an existing install keeps its accounts.
@@ -38,15 +40,15 @@ It can be installed next to the original "Claude Switcher" (different bundle id)
 
 Open the menu bar icon to:
 
-- click any Claude or Codex account to make it active (the active one has a checkmark; hover a row for its email and plan)
+- click a Claude or Codex card to make it active, or press **⌘1** to **⌘9**, or use the arrow keys and Return
 - **Add Account -> Claude Code** runs `claude auth login`; **Add Account -> Codex CLI** opens a Terminal with `codex login`
 - refresh usage with the button at the right of the section header (opening the menu also refreshes numbers older than a minute)
-- **Settings**: auto-switch at limit (per provider), refresh every 2, 3, 4 or 5 minutes, or a random 2-5 minutes each time (default 5), auto-start an idle 5-hour window, notifications on/off, profile photos from Gravatar (off by default; only a SHA-256 hash of the email is sent)
-- **Menu bar shows**: pick any of account name, 5-hour usage, weekly usage (e.g. `Acme · 5h 49% · 7d 20%`); `~49%` marks last known numbers
+- **Settings**: menu bar style, usage shown as used or remaining percent, refresh every 2, 3, 4 or 5 minutes, or a random 2-5 minutes each time (default 5), auto-switch at limit (per provider), auto-start an idle 5-hour window, notifications on/off (problem alerts always show), profile photos from Gravatar (off by default; only a SHA-256 hash of the email is sent)
+- **Settings -> Menu bar**: Minimal (`49%`), Compact (`Acme · 5h 49% · 7d 20%`), Full (whole company name) or Custom (pick the parts), optionally with the account's logo instead of the app icon, and a short name per account; `~49%` marks last known numbers
 - **Personal accounts** get a letter avatar, company accounts their logo
 - **Polite to Anthropic's usage limit**: each account is asked at most once a minute, however often you open the menu or press refresh, and Anthropic's Retry-After is kept across restarts
 - **Works behind corporate proxies** (Zscaler and similar): HTTPS is verified with the macOS Keychain
-- **Remove Account** deletes a saved, inactive account from the Keychain
+- **Settings -> Remove Account** deletes a saved, inactive account from the Keychain, after asking
 
 After switching Claude, verify from any terminal:
 
