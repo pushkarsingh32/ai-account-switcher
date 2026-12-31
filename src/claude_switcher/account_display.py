@@ -30,6 +30,7 @@ class AccountRow:
     provider: str
     kind: str  # "personal" | "company"
     name: str  # short name, e.g. "Acme" or "Personal"
+    plan: str
     label: str  # name plus plan, e.g. "Acme (team)"
     tooltip: str
     domain: str | None  # company domain to take the logo from
@@ -60,11 +61,16 @@ def account_rows(accounts: list[AccountInfo]) -> list[AccountRow]:
         name = "Personal" if kind == "personal" else _company_name(account)
         base.append((account, kind, name))
 
+    # sam@gmail.com and sam@outlook.com need the whole address to be told apart.
+    shorts = [(a.provider, name, a.email.split("@", 1)[0]) for a, _, name in base]
+    told_apart_by = {
+        (a.provider, a.email): a.email if shorts.count(short) > 1 else short[2] for (a, _, _), short in zip(base, shorts)
+    }
+
     rows = []
     for account, kind, name in base:
         clashes = sum(1 for other in base if other[0].provider == account.provider and other[2] == name)
-        local = account.email.split("@", 1)[0]
-        shown = f"{name} · {local}" if clashes > 1 else name
+        shown = f"{name} · {told_apart_by[(account.provider, account.email)]}" if clashes > 1 else name
         plan = account.subscription_type or "unknown"
         tooltip_parts = [account.email, f"Plan: {plan}"]
         if account.org_name and "@" not in account.org_name:
@@ -74,6 +80,7 @@ def account_rows(accounts: list[AccountInfo]) -> list[AccountRow]:
             provider=account.provider,
             kind=kind,
             name=shown,
+            plan=plan,
             label=f"{shown} ({plan})",
             tooltip="\n".join(tooltip_parts),
             domain=None if kind == "personal" else _domain(account.email),
@@ -115,7 +122,7 @@ def logo_candidates_from_html(html: str, base_url: str) -> list[str]:
     return list(dict.fromkeys(ordered))
 
 
-# Letter avatars for personal accounts: muted system-like colors (RGB 0-1) that keep
+# Letter avatars (personal accounts, companies without a logo): muted system-like colors (RGB 0-1) that keep
 # white text readable in light and dark menus.
 AVATAR_COLORS = (
     (0.86, 0.33, 0.30), (0.90, 0.55, 0.20), (0.30, 0.62, 0.36), (0.20, 0.55, 0.75),

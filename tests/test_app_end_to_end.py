@@ -30,6 +30,7 @@ class Web:
         self.limited = {}  # account -> Retry-After header
         self.offline = False
         self.idle = False  # no 5-hour window running
+        self.percent = {}  # account -> 5-hour usage, 34 unless set
         self.during_request = None
 
     def __call__(self, request, timeout=None, context=None):
@@ -46,7 +47,7 @@ class Web:
             body = {"rate_limit": {"primary_window": {"used_percent": 12, "limit_window_seconds": 18000}}}
         else:
             body = {
-                "five_hour": {"utilization": 34.0, "resets_at": "2099-01-01T00:00:00Z"},
+                "five_hour": {"utilization": self.percent.get(who, 34.0), "resets_at": "2099-01-01T00:00:00Z"},
                 "seven_day": {"utilization": 20.0, "resets_at": "2099-01-01T00:00:00Z"},
             }
             if self.idle:
@@ -98,6 +99,7 @@ def world(tmp_path):
     patches += [
         patch.object(core, "_read_oauth_account", return_value=None),
         patch.object(core, "_write_oauth_account"),
+        patch.object(core, "get_auth_status", return_value=None),  # never run the real claude CLI
         patch("urllib.request.urlopen", web),
         patch.object(appmod, "DEFAULT_CONFIG_PATH", config),
         patch.object(appmod, "time", SimpleNamespace(time=clock)),
@@ -122,6 +124,15 @@ def world(tmp_path):
             p.stop()
 
 
+def card(app, email):
+    """The card currently drawn for an account."""
+    return next(r.view._card for r in app._card_rows if r.account.email == email)
+
+
+def press(item):
+    item.callback(item)
+
+
 def spam(app):
     for _ in range(10):
         app._on_refresh_usage(None)
@@ -140,7 +151,7 @@ def test_clicking_everything_asks_each_account_at_most_once_a_minute(world):
     world.now.t += FLOOR - 1
     spam(app)
     assert {w: world.web.count(w) for w in "abcz"} == dict.fromkeys("abcz", 1)
-    assert "34%" in app._usage_cache[("claude", "b@x.com")]  # numbers stay on screen
+    assert card(app, "b@x.com").bars[0].value == "34%"  # numbers stay on screen
     world.now.t += 1
     spam(app)
     assert {w: world.web.count(w) for w in "abcz"} == dict.fromkeys("abcz", 2)
@@ -236,18 +247,104 @@ def test_idle_app_keeps_the_chosen_interval(world):
     assert world.web.count("a") == 7  # launch + every 10 minutes
 
 
+def bar_menu(app):
+    return app.menu["Settings"]["Menu bar"]
+
+
 def test_menu_bar_choices_from_the_real_menu_survive_relaunch(world):
     app = world.launch()
-    bar = app.menu["Settings"]["Menu bar shows"]
     for title in ("Account name", "Weekly usage"):
-        bar[title].callback(bar[title])
+        press(bar_menu(app)["Custom"][title])
     assert app.title == "Acme Corp \u00b7 5h 34% \u00b7 7d 20%"
     world.now.t += 61
     assert world.launch().title == app.title
     for title in ("Account name", "Weekly usage", "5-hour usage"):
-        bar[title].callback(bar[title])
+        press(bar_menu(app)["Custom"][title])
     assert app.title in ("", None)
     assert load_settings(world.config).bar_session is False
+
+
+def style_item(app, style):
+    return next(item for item in bar_menu(app).values() if getattr(item, "_style", None) == style)
+
+
+def test_menu_bar_styles_match_their_examples(world):
+    app = world.launch()
+    app._on_menu_open()  # fills in the examples
+    for style, title in (("minimal", "34%"), ("compact", "Acme \u00b7 5h 34% \u00b7 7d 20%"),
+                         ("full", "Acme Corp \u00b7 5h 34% \u00b7 7d 20%")):
+        assert style_item(app, style).title.endswith(f"   {title}")
+        press(style_item(app, style))
+        assert app.title == title
+        assert style_item(app, style).state == 1
+    press(bar_menu(app)["Custom"]["Weekly usage"])  # a click from a ready-made style means "show this"
+    assert app.title == "5h 34% \u00b7 7d 20%"
+
+
+def test_remaining_percent_everywhere(world):
+    app = world.launch()
+    press(app.menu["Settings"]["Usage shown as"]["Remaining %"])
+    assert app.title == "66%"
+    assert [bar.value for bar in card(app, "b@x.com").bars] == ["66% left", "80% left"]
+
+
+def test_short_name_edit_cancel_and_reset(world):
+    update_settings(world.config, bar_style="compact")
+    app = world.launch()
+    for clicked, text, expected in ((1, "  My\nwork ", "My work"), (0, "Ignored", "My work"), (1, "  ", "Acme")):
+        item = next(i for i in bar_menu(app)["Short names"].values() if i._email == "b@x.com")
+        with patch.object(appmod.rumps, "Window") as window, patch.object(appmod.menu_views, "bring_to_front"):
+            window.return_value.run.return_value = SimpleNamespace(clicked=clicked, text=text)
+            press(item)
+        assert app.title.split(" \u00b7 ")[0] == expected
+
+
+def test_main_menu_only_has_accounts_add_and_settings(world):
+    app = world.launch()
+    titles = [i.title() for i in app.menu._menu.itemArray() if not i.isSeparatorItem() and not i.isHidden() and not i.view()]
+    assert titles == ["Add Account", "Settings"]
+    assert app.menu["Settings"][f"Quit {appmod.APP_NAME}"]._menuitem.keyEquivalent() == "q"
+
+
+def test_remove_asks_first_with_the_full_email(world):
+    app = world.launch()
+    with patch.object(appmod.menu_views, "bring_to_front"):
+        for answer, still_there in ((0, True), (1, False)):
+            appmod.rumps.alert.return_value = answer
+            press(next(i for i in app.menu["Settings"]["Remove Account"].values() if i._email == "c@x.com"))
+            assert "c@x.com" in appmod.rumps.alert.call_args.kwargs["title"]
+            assert ("claude:c@x.com" in app.menu) is still_there
+            assert ("claude-switcher:c@x.com" in world.kc.entries) is still_there
+
+
+def test_near_limit_suggestion_switches_to_the_account_with_most_room(world):
+    world.web.percent = {"b": 88.0, "a": 60.0, "c": 12.0}
+    app = world.launch()
+    item, view = app._suggestion_items["claude"]
+    assert not item._menuitem.isHidden()
+    assert "20% used" in view._texts[1]  # c: 5h 12%, 7d 20%
+    press(item)
+    assert core.get_active_account(world.config).email == "c@x.com"
+    app._on_menu_open()
+    assert app._suggestion_items["claude"][0]._menuitem.isHidden()
+
+
+def test_problem_states_reach_the_cards(world):
+    app = world.launch()
+    world.web.limited["b"] = "2040"
+    world.now.t += 61
+    app._on_refresh_usage(None)
+    limited = card(app, "b@x.com")
+    assert limited.status == "Rate limited, retry in 34m \u00b7 updated 1m ago"
+    assert limited.bars[0].value == "~34%"
+    world.now.t += 600
+    app._on_menu_open()
+    assert card(app, "b@x.com").status == "Rate limited, retry in 24m \u00b7 updated 11m ago"
+    del world.kc.entries["claude-switcher:c@x.com"]
+    app = world.launch()
+    missing = card(app, "c@x.com")
+    assert not missing.enabled and missing.shortcut == ""
+    assert app.menu["claude:c@x.com"].callback is None
 
 
 def test_removed_account_and_empty_config(world):

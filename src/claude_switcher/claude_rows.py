@@ -6,11 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from claude_switcher import warmup
-from claude_switcher.config import AccountInfo, AppSettings, DEFAULT_CONFIG_PATH, DEFAULT_REFRESH_MINUTES, load_accounts
+from claude_switcher.config import AccountInfo, DEFAULT_CONFIG_PATH, DEFAULT_REFRESH_MINUTES, load_accounts
 from claude_switcher.jsonfile import read_json_dict, write_private_json
 from claude_switcher.core import reconcile_live_account, saved_login_belongs_to_account
 from claude_switcher.usage import ERROR_LABELS, claude_usage_state, fetch_active_usage, fetch_usage_for_account
-from claude_switcher.usage_state import UsageState
+from claude_switcher.usage_state import UsageState, format_countdown
 
 CLOBBERED_LABEL = "Saved login is another account's: remove and re-add"
 LOGIN_REQUIRED_LABEL = ERROR_LABELS["login_required"]
@@ -50,43 +50,6 @@ def _fetch_with_warmup(account, is_live, auto_start, may_send_hello) -> dict | N
 def _usage_fields(usage: dict) -> dict:
     """Keep only what the menu needs from a usage response."""
     return {key: usage[key] for key in ("five_hour", "seven_day") if isinstance(usage.get(key), dict)}
-
-
-BAR_NAME_MAX = 14
-
-
-def menu_bar_title(state: UsageState | None, name: str | None = None, settings: AppSettings | None = None) -> str:
-    """Text next to the menu bar icon for the live Claude account.
-
-    Parts are chosen in Settings -> Menu bar shows: account name, 5-hour usage,
-    weekly usage. '~49%' marks last known numbers (rate limited or offline) and
-    '--%' a number not read yet, so the icon never looks broken.
-    """
-    if state is None:
-        return ""
-    settings = settings or AppSettings()
-    windows = {w.label: w for w in state.windows}
-
-    def percent(label: str) -> str:
-        window = windows.get(label)
-        if window is None:
-            return "--%"
-        return f"{'~' if state.stale else ''}{window.percent:.0f}%"
-
-    parts = []
-    if settings.bar_account and name:
-        parts.append(name if len(name) <= BAR_NAME_MAX else name[:BAR_NAME_MAX - 1].rstrip() + "\u2026")
-    both = settings.bar_session and settings.bar_weekly
-    if settings.bar_session:
-        parts.append(f"5h {percent('5h')}" if both else percent("5h"))
-    if settings.bar_weekly:
-        parts.append(f"7d {percent('7d')}")
-    return " \u00b7 ".join(parts)
-
-
-def _format_wait(seconds: float) -> str:
-    minutes = max(1, int(seconds // 60))
-    return f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
 
 
 class UsagePoller:
@@ -186,15 +149,18 @@ class UsagePoller:
 
     def _rate_limited_state(self, email: str, now: float) -> UsageState:
         """Built from the stored deadline each time, so the countdown moves."""
-        wait = max(0.0, self._retry_until.get(email, now) - now)
-        return self._stale(email, f"Rate limited by Anthropic, retry in {_format_wait(wait)}")
+        wait = max(60.0, self._retry_until.get(email, now) - now)
+        retry = f"retry in {format_countdown(wait)}"
+        return self._stale(email, f"Rate limited by Anthropic, {retry}", f"Rate limited, {retry}")
 
-    def _stale(self, email: str, reason: str) -> UsageState:
+    def _stale(self, email: str, reason: str, note: str = "") -> UsageState:
+        """Last known numbers. note: why, in a few words; empty right after a relaunch."""
         good = self._last_good.get(email)
         state = claude_usage_state(good[0]) if good else None
         if not state or not state.available:
-            return UsageState(available=False, display=reason)
-        return replace(state, display=f"{state.display} (as of {_as_of(good[1], self._clock())})", stale=True)
+            return UsageState(available=False, display=reason, note=note)
+        display = f"{state.display} (as of {_as_of(good[1], self._clock())})"
+        return replace(state, display=display, stale=True, read_at=good[1], note=note)
 
     def _poll(self, account, is_live, auto_start, may_send_hello) -> UsageState:
         now = self._clock()
@@ -203,7 +169,7 @@ class UsagePoller:
         interval = self.live_interval if is_live else SAVED_INTERVAL_SECONDS
         if not is_live and not saved_login_belongs_to_account(account):
             self._next_poll[email] = now + interval
-            return UsageState(available=False, display=CLOBBERED_LABEL)
+            return UsageState(available=False, display=CLOBBERED_LABEL, note="Wrong saved login: remove and re-add")
 
         usage = _fetch_with_warmup(account, is_live, auto_start, may_send_hello)
         error = (usage or {}).get("error") if isinstance(usage, dict) else None
@@ -219,9 +185,9 @@ class UsagePoller:
         state = claude_usage_state(usage)
         if state.available:
             self._last_good[email] = (_usage_fields(usage), now)
-            return state
+            return replace(state, read_at=now)
         if isinstance(error, dict) and error.get("code") == "offline":
-            return self._stale(email, state.display)
+            return self._stale(email, state.display, "Offline")
         return state
 
     def all_rows(
@@ -252,6 +218,10 @@ class UsagePoller:
                 states[email] = UsageState(available=False, display="Usage unavailable")
             self._last_shown[email] = states[email]
             asked = True
+        # A removed account that is added again starts clean, but keeps its request timing.
+        for per_account in (self._last_shown, self._next_poll):
+            for email in set(per_account) - set(states):
+                del per_account[email]
         if asked:
             self._forget_removed(set(states))
             self._save()  # once per refresh, after 429s too, so a relaunch honours them

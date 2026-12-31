@@ -2,14 +2,16 @@
 
 import threading
 import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import rumps
 from AppKit import NSImage
-from Foundation import NSOperationQueue, NSMakeSize
+from Foundation import NSOperationQueue
 
-from claude_switcher import keychain, logos, menu_views
-from claude_switcher.account_display import account_rows, avatar_color, avatar_letter
+from claude_switcher import keychain, logos, menu_bar, menu_views, settings_menu
+from claude_switcher.account_card import MAX_SHORTCUTS, Suggestion, build_card, shown_percent, suggest_switch
+from claude_switcher.account_display import AccountRow, account_rows, avatar_color, avatar_letter
 from claude_switcher.auto_switch import (
     account_key,
     choose_auto_switch_target,
@@ -27,13 +29,18 @@ from claude_switcher.codex_usage import (
     fetch_codex_usage_for_account,
     codex_usage_state,
 )
+from claude_switcher.card_views import BANNER_HEIGHT, AccountCardView, SuggestionView
 from claude_switcher.config import (
+    AccountInfo,
+    BAR_NAME_MAX,
+    BAR_STYLE_CUSTOM,
+    get_short_name,
+    set_short_name,
     load_accounts,
     get_active_account,
     load_settings,
     update_settings,
     REFRESH_MINUTES_CHOICES,
-    REFRESH_RANDOM,
     next_refresh_delay,
     set_auto_switch_enabled,
     DEFAULT_CONFIG_PATH,
@@ -65,14 +72,30 @@ def _on_main_thread(fn):
     NSOperationQueue.mainQueue().addOperationWithBlock_(fn)
 
 
+@dataclass
+class CardRow:
+    """One account's card in the current menu, with what is needed to redraw it."""
+
+    account: AccountInfo
+    row: AccountRow
+    position: int
+    has_login: bool
+    image: object
+    item: rumps.MenuItem
+    view: AccountCardView
+
+
 class ClaudeSwitcherApp(rumps.App):
     def __init__(self):
         icon_path = Path(__file__).parent / "resources" / "icon.png"
         super().__init__("", icon=str(icon_path), template=True, quit_button=None)
+        self._app_icon = self._icon_nsimage
         self.config_path = DEFAULT_CONFIG_PATH
-        self._usage_cache: dict[tuple[str, str], str] = {}
         self._usage_state_cache: dict[tuple[str, str], UsageState] = {}
-        self._usage_items: dict[tuple[str, str], rumps.MenuItem] = {}
+        self._card_rows: list[CardRow] = []
+        self._suggestions: dict[str, Suggestion | None] = {}
+        self._suggestion_items: dict[str, tuple[rumps.MenuItem, SuggestionView]] = {}
+        self._refresh_labels: list = []
         self._last_auto_switch_attempt: dict[str, float] = {}
         self._refresh_in_progress = False
         self._switch_in_progress: set[str] = set()
@@ -81,8 +104,11 @@ class ClaudeSwitcherApp(rumps.App):
         self._claude_poller = claude_rows.UsagePoller(store_path=claude_rows.LAST_USAGE_PATH)
         self._logo_fetching: set[str] = set()
         self._last_fetch_started = 0.0
+        # The account Claude Code is really logged in to; None when logged out or not known yet.
+        self._live_claude_email: str | None = None
         # Refresh when the menu opens. NSMenu holds its delegate weakly, so keep a reference.
-        self._menu_delegate = menu_views.MenuOpenDelegate.alloc().initWithCallback_(self._on_menu_open)
+        self._menu_delegate = menu_views.MenuOpenDelegate.alloc().initWithOpen_close_(self._on_menu_open, self._on_menu_close)
+        self._menu_is_open = False
         self.menu._menu.setDelegate_(self._menu_delegate)
         # The app decides when the active account is due (fixed or random delay); the
         # poller only keeps a floor just under the 2-minute minimum.
@@ -130,7 +156,7 @@ class ClaudeSwitcherApp(rumps.App):
         accounts = load_accounts(self.config_path)
         self.menu.clear()
         menu_views.release_targets()
-        self._usage_items = {}
+        self._card_rows, self._suggestion_items, self._refresh_labels = [], {}, []
 
         claude_accounts = [a for a in accounts if a.provider == "claude"]
         codex_accounts = [a for a in accounts if a.provider == "codex"]
@@ -146,104 +172,146 @@ class ClaudeSwitcherApp(rumps.App):
             first = False
 
         self.menu.add(rumps.separator)
-        add_menu = self._with_symbol(rumps.MenuItem("Add Account"), "plus.circle", "Add account")
+        add_menu = settings_menu.with_symbol(rumps.MenuItem("Add Account"), "plus.circle", "Add account")
         add_menu.add(rumps.MenuItem(f"{PROVIDER_LABELS['claude']}\u2026", callback=self._on_add_claude_account))
         add_menu.add(rumps.MenuItem(f"{PROVIDER_LABELS['codex']}\u2026", callback=self._on_add_codex_account))
         self.menu.add(add_menu)
 
-        if accounts:
-            remove_menu = self._with_symbol(rumps.MenuItem("Remove Account"), "minus.circle", "Remove account")
-            for account in accounts:
-                provider_label = "Claude" if account.provider == "claude" else "Codex"
-                # Full email here on purpose: removing is destructive, so show exactly which login.
-                item = rumps.MenuItem(f"{account.email} ({provider_label})", callback=self._on_remove_account)
-                item._email = account.email
-                item._provider = account.provider
-                remove_menu.add(item)
-            self.menu.add(remove_menu)
+        settings = load_settings(self.config_path)
+        self.menu.add(settings_menu.build(self, settings, accounts, PROVIDER_LABELS, self._bar_example, APP_NAME))
+        self._update_cards()
 
-        self._add_settings_menu()
-        self.menu.add(rumps.separator)
-        quit_item = rumps.MenuItem(f"Quit {APP_NAME}", callback=rumps.quit_application, key="q")
-        self.menu.add(quit_item)
+    def _sync_menu(self, logins: dict[tuple[str, str], bool] | None = None):
+        """After a switch or refresh: update the cards in place. The menu is only rebuilt when
+        accounts were added, removed or changed, because a rebuild makes an open menu jump.
 
-    @staticmethod
-    def _with_symbol(item, name: str, description: str):
-        image = menu_views.symbol(name, description)
-        if image is not None:
-            item._menuitem.setImage_(image)
-        return item
+        logins: which accounts have a saved login, if already read off the main thread.
+        """
+        logins = logins or {}
+        accounts = {account_key(a): a for a in load_accounts(self.config_path)}
+
+        def identity(account, has_login):
+            return (account_key(account), account.subscription_type, account.org_name, has_login)
+
+        shown = [identity(r.account, r.has_login) for r in self._card_rows]
+        current = [
+            identity(a, logins[key] if key in logins else self._has_credentials(a)) for key, a in accounts.items()
+        ]
+        if sorted(shown) != sorted(current):
+            self._rebuild_menu()
+            return
+        for card_row in self._card_rows:
+            card_row.account = accounts[account_key(card_row.account)]
+        self._update_cards()
 
     def _add_provider_section(self, provider: str, accounts, with_refresh: bool = False):
         header = rumps.MenuItem(PROVIDER_LABELS[provider])
         header.set_callback(None)
-        header._menuitem.setView_(menu_views.section_header(
+        header_view, refresh_label = menu_views.section_header(
             PROVIDER_LABELS[provider],
             on_refresh=(lambda: self._on_refresh_usage(None)) if with_refresh else None,
-        ))
+        )
+        header._menuitem.setView_(header_view)
         self.menu.add(header)
+        if with_refresh:
+            self._refresh_labels.append(refresh_label)
 
-        rows = {row.email: row for row in account_rows(accounts)}
-        for account in accounts:
-            row = rows[account.email]
-            has_creds = self._has_credentials(account)
-            if has_creds:
-                callback = (
-                    self._on_claude_account_click
-                    if provider == "claude"
-                    else self._on_codex_account_click
-                )
-                item = rumps.MenuItem(row.label, callback=callback)
-            else:
-                item = rumps.MenuItem(f"{row.label}: unavailable", callback=None)
-            item.state = 1 if account.active else 0
-            item._menuitem.setToolTip_(row.tooltip)
-            image = self._row_image(row)
-            if image is not None:
-                item._menuitem.setImage_(image)
+        # Always in the menu, hidden until there is something to suggest: showing it later
+        # does not need a rebuild, which would disturb an open menu.
+        suggestion = rumps.MenuItem(f"suggestion:{provider}", callback=self._on_suggestion_click)
+        suggestion._provider = provider
+        view = SuggestionView.alloc().initWithHeight_(BANNER_HEIGHT)
+        suggestion._menuitem.setView_(view)
+        suggestion._menuitem.setHidden_(True)
+        self._suggestion_items[provider] = (suggestion, view)
+        self.menu.add(suggestion)
+
+        callback = self._on_claude_account_click if provider == "claude" else self._on_codex_account_click
+        for account, row in zip(accounts, account_rows(accounts)):
+            has_login = self._has_credentials(account)
+            position = len(self._card_rows) + 1
+            # The title is only the item's key in self.menu.
+            item = rumps.MenuItem(
+                f"{provider}:{account.email}",
+                callback=callback if has_login else None,
+                key=str(position) if has_login and position <= MAX_SHORTCUTS else "",
+            )
             item._email = account.email
             item._provider = provider
+            view = AccountCardView.alloc().initWithHeight_(1)  # show() sets the real height
+            item._menuitem.setView_(view)
             self.menu.add(item)
+            item._menuitem.setTitle_("")  # the menu's width follows titles, even hidden ones
+            self._card_rows.append(CardRow(account, row, position, has_login, self._row_image(row), item, view))
 
-            if has_creds:
-                key = account_key(account)
-                cached = self._usage_cache.get(key, "\u2022\u2022\u2022")
-                usage_label = rumps.MenuItem(f"       \u2502  {cached}", callback=None)
-                usage_label._email = account.email
-                usage_label._provider = provider
-                self._usage_items[key] = usage_label
-                self.menu.add(usage_label)
+    def _update_cards(self):
+        """Redraw every card and suggestion in place from the latest numbers."""
+        settings = load_settings(self.config_path)
+        now = time.time()
+        for card_row in self._card_rows:
+            card = build_card(
+                card_row.row,
+                self._usage_state_cache.get(account_key(card_row.account)),
+                active=card_row.account.active,
+                has_login=card_row.has_login,
+                remaining=settings.show_remaining,
+                position=card_row.position,
+                now=now,
+                format_time=menu_views.friendly_time,
+            )
+            card_row.view.show(card, card_row.image)
+            menu_views.set_spoken_text(card_row.item._menuitem, card.spoken)
+        for provider, (item, view) in self._suggestion_items.items():
+            self._update_suggestion(provider, item, view, settings)
+        for label in self._refresh_labels:
+            label.setHidden_(not self._refresh_in_progress)
+
+    def _update_suggestion(self, provider: str, item, view, settings):
+        suggestion = self._suggestions.get(provider)
+        rows = {r.account.email: r for r in self._card_rows if r.account.provider == provider}
+        active = rows.get(suggestion.active_email) if suggestion else None
+        target = rows.get(suggestion.target_email) if suggestion else None
+        # A switch or removal since the last refresh makes the suggestion outdated.
+        visible = bool(active and target and active.account.active)
+        if self._menu_is_open:
+            # Appearing or disappearing now would push the cards away from the pointer.
+            visible = visible and not item._menuitem.isHidden()
+            if not visible:
+                return
+        item._menuitem.setHidden_(not visible)
+        if not visible:
+            return
+        names = {
+            r.account.email: get_short_name(settings, provider, r.account.email) or r.row.name for r in (active, target)
+        }
+        room = shown_percent(suggestion.target_percent, settings.show_remaining)
+        title = f"{names[suggestion.active_email]} is near its limit"
+        detail = f"{names[suggestion.target_email]} has the most room: {room} {'left' if settings.show_remaining else 'used'}"
+        item._email = suggestion.target_email
+        menu_views.set_spoken_text(item._menuitem, f"{title}. Switch: {detail}")
+        view.show(title, detail)
 
     def _row_image(self, row):
-        """Personal: Gravatar photo (opt-in) or a letter avatar. Company: logo, else a building."""
-        if row.kind == "personal":
-            return self._personal_image(row.email)
-        path = logos.cached_logo(row.domain)
-        image = NSImage.alloc().initWithContentsOfFile_(str(path)) if path else None
-        if image is None:
-            symbol = "person.crop.circle.fill" if row.kind == "personal" else "building.2.fill"
-            description = "Personal account" if row.kind == "personal" else "Company account"
-            image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, description)
+        """Personal: Gravatar photo (opt-in). Company: logo. Otherwise a letter."""
+        personal = row.kind == "personal"
+        if personal:
+            wanted = load_settings(self.config_path).profile_photos
+            key, cached, needs_fetch, fetch = row.email, logos.cached_avatar, logos.avatar_needs_fetch, logos.fetch_avatar
+        else:
+            wanted = True
+            key, cached, needs_fetch, fetch = row.domain, logos.cached_logo, logos.needs_fetch, logos.fetch_logo
+        if wanted:
+            if needs_fetch(key):
+                self._fetch_image_in_background(key, fetch)
+            path = cached(key)
+            image = NSImage.alloc().initWithContentsOfFile_(str(path)) if path else None
             if image is not None:
-                image.setTemplate_(True)
-        if image is not None:
-            image.setSize_(NSMakeSize(16, 16))
-        if row.domain and logos.needs_fetch(row.domain):
-            self._fetch_image_in_background(row.domain, logos.fetch_logo)
-        return image
-
-    def _personal_image(self, email: str):
-        if load_settings(self.config_path).profile_photos:
-            path = logos.cached_avatar(email)
-            photo = NSImage.alloc().initWithContentsOfFile_(str(path)) if path else None
-            if photo is not None:
-                return menu_views.circular(photo)
-            if logos.avatar_needs_fetch(email):
-                self._fetch_image_in_background(email, logos.fetch_avatar)
-        return menu_views.letter_avatar(avatar_letter(email), avatar_color(email))
+                return menu_views.clipped(image, circle=personal)
+        letter_from = row.email if personal else row.name
+        return menu_views.letter_avatar(avatar_letter(letter_from), avatar_color(key), circle=personal)
 
     def _fetch_image_in_background(self, key: str, fetch):
-        """Run fetch(key) off the main thread once; rebuild the menu if an image arrived."""
+        """Run fetch(key) off the main thread once; show the image if one arrived."""
         if key in self._logo_fetching:
             return
         self._logo_fetching.add(key)
@@ -257,60 +325,52 @@ class ClaudeSwitcherApp(rumps.App):
             def _finish():
                 self._logo_fetching.discard(key)
                 if found:
-                    self._rebuild_menu()
+                    for card_row in self._card_rows:
+                        card_row.image = self._row_image(card_row.row)
+                    self._update_cards()
+                    self._update_title()
 
             _on_main_thread(_finish)
 
         threading.Thread(target=_work, daemon=True).start()
 
-    def _add_settings_menu(self):
+    def _on_choose_bar_style(self, sender):
+        update_settings(self.config_path, bar_style=sender._style)
+        self._settings_changed()
+
+    def _on_toggle_bar_part(self, sender):
+        """Changing a part moves to the custom style, starting from its own saved choices."""
         settings = load_settings(self.config_path)
-        settings_menu = self._with_symbol(rumps.MenuItem("Settings"), "gearshape", "Settings")
+        changes = {"bar_style": BAR_STYLE_CUSTOM}
+        # From a ready-made style the switches look off, so a click there means "show this".
+        changes[sender._setting] = settings.bar_style != BAR_STYLE_CUSTOM or not getattr(settings, sender._setting)
+        update_settings(self.config_path, **changes)
+        self._settings_changed()
 
-        auto_menu = rumps.MenuItem("Auto-switch at limit")
-        for provider in ("claude", "codex"):
-            item = rumps.MenuItem(PROVIDER_LABELS[provider], callback=self._on_toggle_auto_switch)
-            item._provider = provider
-            item.state = 1 if settings.auto_switch.get(provider, False) else 0
-            auto_menu.add(item)
-        settings_menu.add(auto_menu)
+    def _on_choose_usage_display(self, sender):
+        update_settings(self.config_path, show_remaining=sender._remaining)
+        self._settings_changed()
 
-        bar_menu = rumps.MenuItem("Menu bar shows")
-        for title, name in (
-            ("Account name", "bar_account"),
-            ("5-hour usage", "bar_session"),
-            ("Weekly usage", "bar_weekly"),
-        ):
-            item = rumps.MenuItem(title, callback=self._on_toggle_setting)
-            item._setting = name
-            item.state = 1 if getattr(settings, name) else 0
-            bar_menu.add(item)
-        settings_menu.add(bar_menu)
+    def _on_edit_short_name(self, sender):
+        current = get_short_name(load_settings(self.config_path), sender._provider, sender._email)
+        window = rumps.Window(
+            title=f"Short name for {sender._name}",
+            message=f"Shown in the menu bar, up to {BAR_NAME_MAX} characters. Leave empty for the automatic name.",
+            default_text=current or menu_bar.default_short_name(sender._name),
+            ok="Save",
+            cancel="Cancel",
+            dimensions=(220, 24),
+        )
+        menu_views.bring_to_front()
+        response = window.run()
+        if response.clicked != 1:
+            return
+        set_short_name(sender._provider, sender._email, response.text, self.config_path)
+        self._settings_changed()
 
-        refresh_menu = rumps.MenuItem("Refresh every")
-        for minutes in REFRESH_MINUTES_CHOICES:
-            item = rumps.MenuItem(f"{minutes} minutes", callback=self._on_choose_refresh_minutes)
-            item._minutes = minutes
-            item.state = 1 if settings.refresh_minutes == minutes else 0
-            refresh_menu.add(item)
-        refresh_menu.add(rumps.separator)
-        low, high = min(REFRESH_MINUTES_CHOICES), max(REFRESH_MINUTES_CHOICES)
-        item = rumps.MenuItem(f"Random ({low}\u2013{high} minutes)", callback=self._on_choose_refresh_minutes)
-        item._minutes = REFRESH_RANDOM
-        item.state = 1 if settings.refresh_minutes == REFRESH_RANDOM else 0
-        refresh_menu.add(item)
-        settings_menu.add(refresh_menu)
-
-        for title, name in (
-            ("Auto-start 5h window (Claude)", "auto_start_window"),
-            ("Show notifications", "notifications"),
-            ("Profile photos (Gravatar)", "profile_photos"),
-        ):
-            item = rumps.MenuItem(title, callback=self._on_toggle_setting)
-            item._setting = name
-            item.state = 1 if getattr(settings, name) else 0
-            settings_menu.add(item)
-        self.menu.add(settings_menu)
+    def _settings_changed(self):
+        self._rebuild_menu()
+        self._update_title()
 
     def _on_choose_refresh_minutes(self, sender):
         update_settings(self.config_path, refresh_minutes=sender._minutes)
@@ -321,11 +381,7 @@ class ClaudeSwitcherApp(rumps.App):
     def _on_toggle_setting(self, sender):
         enabled = not getattr(load_settings(self.config_path), sender._setting)
         update_settings(self.config_path, **{sender._setting: enabled})
-        sender.state = 1 if enabled else 0
-        if sender._setting.startswith("bar_"):
-            self._update_title()
-        elif sender._setting == "profile_photos":
-            self._rebuild_menu()
+        self._settings_changed()
 
     def _notify(self, subtitle: str, message: str, important: bool = False):
         """Routine notifications obey the setting; problems (important=True) always show."""
@@ -357,6 +413,9 @@ class ClaudeSwitcherApp(rumps.App):
     def _on_codex_account_click(self, sender):
         self._switch_account("codex", sender._email)
 
+    def _on_suggestion_click(self, sender):
+        self._switch_account(sender._provider, sender._email)
+
     def _switch_account(self, provider: str, email: str):
         active = get_active_account(self.config_path, provider=provider)
         if active and active.email == email:
@@ -372,6 +431,7 @@ class ClaudeSwitcherApp(rumps.App):
             try:
                 if provider == "claude":
                     switch_account(email, self.config_path)
+                    self._live_claude_email = email
                 else:
                     switch_codex_account(email, self.config_path)
             except Exception as exc:
@@ -383,7 +443,8 @@ class ClaudeSwitcherApp(rumps.App):
                     rumps.alert(title="Error", message=error)
                 else:
                     self._notify(f"{PROVIDER_LABELS[provider]} account switched", email)
-                self._rebuild_menu()
+                self._sync_menu()
+                self._update_title()  # the last known numbers of the new account, at once
                 self._claude_poller.poll_now()
                 self._fetch_all_usage()
 
@@ -419,6 +480,7 @@ class ClaudeSwitcherApp(rumps.App):
             def _finish():
                 self._notify(subtitle, message, important=subtitle == "Error")
                 self._rebuild_menu()
+                self._claude_poller.poll_now()  # a new login replaces what the old one showed
                 self._fetch_all_usage()
 
             _on_main_thread(_finish)
@@ -476,11 +538,12 @@ class ClaudeSwitcherApp(rumps.App):
         # Any refresh (timer, menu open, switch) pushes the next background one back.
         refresh_setting = load_settings(self.config_path).refresh_minutes
         self._next_refresh_at = self._last_fetch_started + next_refresh_delay(refresh_setting)
-        before = get_active_account(self.config_path, provider="claude")
+        for label in self._refresh_labels:
+            label.setHidden_(False)
 
         def _fetch():
             auto_switch_results = []
-            active_changed = False
+            logins = {}
             try:
                 # The live login can change outside the app (/login in Claude Code), so
                 # all_rows works out who is live from the Keychain before reading usage.
@@ -488,9 +551,7 @@ class ClaudeSwitcherApp(rumps.App):
                 claude_live, claude_states = self._claude_poller.all_rows(
                     self.config_path, settings.auto_start_window, self._may_send_hello
                 )
-                after = get_active_account(self.config_path, provider="claude")
-                active_changed = (before and before.email) != (after and after.email)
-                self._title_state = claude_states.get(claude_live.email) if claude_live else None
+                self._live_claude_email = claude_live.email if claude_live else None
                 codex_active = get_active_account(self.config_path, provider="codex")
 
                 for account in load_accounts(self.config_path):
@@ -502,19 +563,23 @@ class ClaudeSwitcherApp(rumps.App):
                         state = self._codex_state(account, codex_active)
                     key = account_key(account)
                     self._usage_state_cache[key] = state
-                    self._usage_cache[key] = state.display
 
                 for provider in ("claude", "codex"):
                     result = self._attempt_auto_switch(provider)
                     if result:
                         auto_switch_results.append(result)
+                accounts = load_accounts(self.config_path)
+                logins = {account_key(account): self._has_credentials(account) for account in accounts}
+                usage_now = self._current_usage()
+                self._suggestions = {
+                    provider: suggest_switch(provider, accounts, usage_now, self._can_auto_switch_to)
+                    for provider in PROVIDER_LABELS
+                }
             finally:
                 def _finish():
                     self._refresh_in_progress = False
-                    if active_changed or any(result["status"] == "switched" for result in auto_switch_results):
-                        self._rebuild_menu()
+                    self._sync_menu(logins)
                     self._update_title()
-                    self._update_usage_labels()
                     for result in auto_switch_results:
                         self._notify_auto_switch_result(result)
                     if any(result["status"] == "switched" for result in auto_switch_results):
@@ -531,14 +596,46 @@ class ClaudeSwitcherApp(rumps.App):
         self._last_hello[email] = now
         return True
 
+    def _bar_inputs(self, settings):
+        """What menu_bar needs to describe the live Claude account."""
+        accounts = load_accounts(self.config_path)
+        live = next((a for a in accounts if a.provider == "claude" and a.email == self._live_claude_email), None)
+        if live is None:
+            return None, None, settings, None
+        return self._current_usage().get(account_key(live)), *self._bar_names(live, settings)
+
+    @staticmethod
+    def _bar_names(account, settings):
+        # One account at a time, so no '· name' suffix that tells apart same-company rows.
+        return account_rows([account])[0].name, settings, get_short_name(settings, account.provider, account.email)
+
+    def _current_usage(self) -> dict[tuple[str, str], UsageState]:
+        """Last read usage, without windows that have reset since."""
+        now = time.time()
+        return {key: state.at(now) for key, state in self._usage_state_cache.items()}
+
+    def _bar_example(self, style: str) -> str:
+        settings = replace(load_settings(self.config_path), bar_style=style)
+        return menu_bar.bar_title(*self._bar_inputs(settings))
+
     def _update_title(self):
-        """Show the parts chosen in Settings -> Menu bar shows next to the icon."""
-        live = get_active_account(self.config_path, provider="claude")
-        # Only the live account, so no '· name' suffix that tells apart same-company rows.
-        row = account_rows([live])[0] if live else None
-        self.title = claude_rows.menu_bar_title(
-            getattr(self, "_title_state", None), row.name if row else None, load_settings(self.config_path)
-        )
+        """Text and icon in the menu bar, as chosen in Settings -> Menu bar."""
+        settings = load_settings(self.config_path)
+        pieces = menu_bar.bar_parts(*self._bar_inputs(settings))
+        self.title = menu_bar.SEPARATOR.join(text for text, _ in pieces)
+
+        image = None
+        if settings.bar_logo:
+            image = next((r.image for r in self._card_rows if r.account.provider == "claude" and r.account.active), None)
+        self._icon_nsimage = menu_views.bar_icon(image) if image is not None else self._app_icon
+        status_app = getattr(self, "_nsapp", None)  # exists once run() has started
+        if status_app is not None:
+            status_app.setStatusBarIcon()
+            reserve = [
+                menu_bar.usual_width_example(*self._bar_names(account, settings))
+                for account in load_accounts(self.config_path) if account.provider == "claude"
+            ]
+            menu_views.style_status_item(status_app.nsstatusitem, pieces, menu_bar.SEPARATOR, reserve)
 
     def _codex_state(self, account, active_account) -> UsageState:
         """Codex usage, asked at most once per MIN_GAP_SECONDS per account."""
@@ -553,7 +650,7 @@ class ClaudeSwitcherApp(rumps.App):
                 if active_account and active_account.email == account.email
                 else fetch_codex_usage_for_account(account.email)
             )
-            return codex_usage_state(usage)
+            return replace(codex_usage_state(usage), read_at=now)
         except Exception:
             return UsageState(available=False, display="Usage unavailable")
 
@@ -563,7 +660,8 @@ class ClaudeSwitcherApp(rumps.App):
         if not active:
             return None
 
-        active_state = self._usage_state_cache.get(account_key(active))
+        usage_now = self._current_usage()
+        active_state = usage_now.get(account_key(active))
         if not active_state or not should_auto_switch(
             active_state,
             settings.auto_switch.get(provider, False),
@@ -582,7 +680,7 @@ class ClaudeSwitcherApp(rumps.App):
             provider=provider,
             accounts=accounts,
             active_email=active.email,
-            usage_by_account=self._usage_state_cache,
+            usage_by_account=usage_now,
             has_credentials=self._can_auto_switch_to,
             threshold=settings.auto_switch_threshold,
         )
@@ -592,6 +690,7 @@ class ClaudeSwitcherApp(rumps.App):
         try:
             if provider == "claude":
                 switch_account(target.email, self.config_path)
+                self._live_claude_email = target.email
             else:
                 switch_codex_account(target.email, self.config_path)
         except Exception as exc:
@@ -614,18 +713,19 @@ class ClaudeSwitcherApp(rumps.App):
         elif result["status"] == "error":
             self._notify(f"{label} auto-switch failed", result.get("message", "Unknown error"), important=True)
 
-    def _update_usage_labels(self):
-        """Update usage labels in the menu from cache."""
-        for key, item in self._usage_items.items():
-            usage_text = self._usage_cache.get(key, "Usage unavailable")
-            item.title = f"       \u2502  {usage_text}"
-
     def _on_refresh_usage(self, _):
         """Refresh usage data for all accounts."""
         self._claude_poller.poll_now()
         self._fetch_all_usage()
 
+    def _on_menu_close(self):
+        self._menu_is_open = False
+
     def _on_menu_open(self):
+        settings_menu.refresh_examples(self.menu["Settings"], self._bar_example)
+        self._menu_is_open = False  # not on screen yet, so the suggestion may still change
+        self._update_cards()  # "updated 3m ago" and reset countdowns move on between refreshes
+        self._menu_is_open = True
         # Floor for the whole refresh (Codex has no per-account poller); Claude accounts
         # are further limited per account by the poller and Retry-After.
         if time.time() - self._last_fetch_started < claude_rows.MENU_OPEN_MIN_AGE_SECONDS:
@@ -641,13 +741,31 @@ class ClaudeSwitcherApp(rumps.App):
         """Remove a saved account."""
         email = sender._email
         provider = sender._provider
-        active = get_active_account(self.config_path, provider=provider)
 
-        if active and active.email == email:
+        def refuse_if_active() -> bool:
+            active = get_active_account(self.config_path, provider=provider)
+            if not active or active.email != email:
+                return False
             rumps.alert(
                 title="Cannot remove",
                 message=f"You cannot remove the active {PROVIDER_LABELS[provider]} account. Switch first.",
             )
+            return True
+
+        if refuse_if_active():
+            return
+        menu_views.bring_to_front()
+        confirmed = rumps.alert(
+            title=f"Remove {email}?",
+            message=(
+                f"This deletes the saved {PROVIDER_LABELS[provider]} login from this Mac. "
+                "To use the account here again, add it and sign in."
+            ),
+            ok="Remove",
+            cancel="Cancel",
+        )
+        # Asked again: auto-switch may have made it the active one while the question was open.
+        if confirmed != 1 or refuse_if_active():
             return
 
         if provider == "claude":

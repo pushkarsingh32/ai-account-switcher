@@ -16,6 +16,15 @@ REFRESH_MINUTES_CHOICES = (2, 3, 4, 5)
 DEFAULT_REFRESH_MINUTES = 5
 # Wait a different random time, within the range above, before each refresh.
 REFRESH_RANDOM = "random"
+# Ready-made menu bar styles and the parts each one shows (menu_bar.py turns them into text).
+BAR_STYLE_PARTS = {
+    "minimal": ("highest",),
+    "compact": ("short_name", "5h", "7d"),
+    "full": ("name", "5h", "7d"),
+}
+BAR_STYLE_CUSTOM = "custom"
+BAR_STYLES = (*BAR_STYLE_PARTS, BAR_STYLE_CUSTOM)
+BAR_NAME_MAX = 14
 
 
 @dataclass
@@ -44,6 +53,11 @@ class AppSettings:
     bar_account: bool = False
     bar_session: bool = True
     bar_weekly: bool = False
+    # One of BAR_STYLES; "custom" follows the three switches above.
+    bar_style: str = BAR_STYLE_CUSTOM
+    bar_logo: bool = False  # the active account's logo instead of the app icon
+    show_remaining: bool = False  # percent left instead of percent used
+    short_names: dict[str, str] = field(default_factory=dict)  # "provider:email" -> menu bar name
     # Personal accounts: look up a Gravatar photo (sends a SHA-256 hash of the email).
     profile_photos: bool = False
 
@@ -101,7 +115,23 @@ def _settings_from_dict(data: dict | None) -> AppSettings:
         bar_session=bool(data.get("bar_session", defaults.bar_session)),
         bar_weekly=bool(data.get("bar_weekly", defaults.bar_weekly)),
         profile_photos=bool(data.get("profile_photos", defaults.profile_photos)),
+        bar_style=data.get("bar_style") if data.get("bar_style") in BAR_STYLES else BAR_STYLE_CUSTOM,
+        bar_logo=bool(data.get("bar_logo", defaults.bar_logo)),
+        show_remaining=bool(data.get("show_remaining", defaults.show_remaining)),
+        short_names=_valid_short_names(data.get("short_names")),
     )
+
+
+def clean_short_name(name) -> str:
+    """One line, trimmed, at most BAR_NAME_MAX characters; '' if there is nothing left."""
+    return " ".join(str(name).split())[:BAR_NAME_MAX].rstrip()
+
+
+def _valid_short_names(value) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {key: clean_short_name(name) for key, name in value.items() if isinstance(name, str)}
+    return {key: name for key, name in cleaned.items() if name}
 
 
 def _valid_refresh_minutes(value) -> int | str | None:
@@ -143,13 +173,14 @@ def save_accounts(accounts: list[AccountInfo], path: Path = DEFAULT_CONFIG_PATH)
 
 
 def add_account(account: AccountInfo, path: Path = DEFAULT_CONFIG_PATH) -> None:
-    """Add or update an account, matched by email and provider."""
+    """Add an account, or update it in place: its position is its row in the menu."""
     accounts = load_accounts(path)
-    accounts = [
-        a for a in accounts
-        if not (a.email == account.email and a.provider == account.provider)
-    ]
-    accounts.append(account)
+    known = [(a.email, a.provider) for a in accounts]
+    key = (account.email, account.provider)
+    if key in known:
+        accounts[known.index(key)] = account
+    else:
+        accounts.append(account)
     save_accounts(accounts, path)
 
 
@@ -158,6 +189,8 @@ def remove_account(email: str, path: Path = DEFAULT_CONFIG_PATH, provider: str =
     accounts = load_accounts(path)
     accounts = [a for a in accounts if not (a.email == email and a.provider == provider)]
     save_accounts(accounts, path)
+    if get_short_name(load_settings(path), provider, email):
+        set_short_name(provider, email, "", path)
 
 
 def get_active_account(
@@ -196,17 +229,25 @@ def save_settings(settings: AppSettings, path: Path = DEFAULT_CONFIG_PATH) -> No
     _write_config_data(data, path)
 
 
+# Changed through set_auto_switch_enabled / set_short_name, not update_settings.
+_OWN_SETTER = ("auto_switch", "auto_switch_threshold", "short_names")
+
+
 def update_settings(path: Path = DEFAULT_CONFIG_PATH, **changes) -> AppSettings:
     """Change settings by name (e.g. notifications=False, refresh_minutes=3) and save them."""
     settings = load_settings(path)
     for name, value in changes.items():
-        if name not in AppSettings.__dataclass_fields__ or name in ("auto_switch", "auto_switch_threshold"):
+        if name not in AppSettings.__dataclass_fields__ or name in _OWN_SETTER:
             raise ValueError(f"Unknown setting: {name}")
         if name == "refresh_minutes":
             minutes = _valid_refresh_minutes(value)
             if minutes is None:
                 raise ValueError(f"refresh_minutes must be one of {REFRESH_MINUTES_CHOICES} or {REFRESH_RANDOM!r}")
             settings.refresh_minutes = minutes
+        elif name == "bar_style":
+            if value not in BAR_STYLES:
+                raise ValueError(f"bar_style must be one of {BAR_STYLES}")
+            settings.bar_style = value
         else:
             setattr(settings, name, bool(value))
     save_settings(settings, path)
@@ -225,6 +266,26 @@ def set_auto_switch_enabled(
     """Enable or disable auto-switch for one provider."""
     settings = load_settings(path)
     settings.auto_switch[provider] = bool(enabled)
+    save_settings(settings, path)
+
+
+def _short_name_key(provider: str, email: str) -> str:
+    return f"{provider}:{email}"
+
+
+def get_short_name(settings: AppSettings, provider: str, email: str) -> str | None:
+    """The menu bar name chosen by the user, or None."""
+    return settings.short_names.get(_short_name_key(provider, email))
+
+
+def set_short_name(provider: str, email: str, name: str, path: Path = DEFAULT_CONFIG_PATH) -> None:
+    """Choose an account's menu bar name; an empty name goes back to the automatic one."""
+    settings = load_settings(path)
+    key, name = _short_name_key(provider, email), clean_short_name(name)
+    if name:
+        settings.short_names[key] = name
+    else:
+        settings.short_names.pop(key, None)
     save_settings(settings, path)
 
 

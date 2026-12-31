@@ -1,7 +1,7 @@
 """Codex CLI usage fetching via ChatGPT backend APIs."""
 
 import json
-from datetime import datetime, timezone
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -15,7 +15,7 @@ from claude_switcher.codex_core import (
     refresh_codex_credentials,
     write_active_codex_credentials,
 )
-from claude_switcher.usage_state import UsageState, UsageWindow
+from claude_switcher.usage_state import UsageState, UsageWindow, format_countdown
 
 CODEX_USAGE_URLS = (
     "https://chatgpt.com/backend-api/wham/usage",
@@ -136,25 +136,22 @@ def fetch_active_codex_usage() -> dict | None:
     return usage
 
 
-def _format_reset_delta(reset_at: float) -> str:
-    """Convert a Unix timestamp to a human-readable countdown."""
+def _reset_time(window: dict) -> float | None:
     try:
-        now = datetime.now(timezone.utc)
-        target = datetime.fromtimestamp(float(reset_at), tz=timezone.utc)
-    except (TypeError, ValueError, OSError):
-        return "?"
+        return float(window["reset_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
-    total_seconds = int((target - now).total_seconds())
-    if total_seconds <= 0:
-        return "now"
-    days = total_seconds // 86400
-    hours = (total_seconds % 86400) // 3600
-    minutes = (total_seconds % 3600) // 60
-    if days > 0:
-        return f"{days}d {hours}h"
-    if hours > 0:
-        return f"{hours}h {minutes}m"
-    return f"{minutes}m"
+
+def _window_label(window: dict, default: str) -> str:
+    """'5h' or '7d' from the window's own length, which differs between plans."""
+    try:
+        hours = round(float(window["limit_window_seconds"]) / 3600)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return default
+    if hours <= 0:
+        return default
+    return f"{hours // 24}d" if hours % 24 == 0 else f"{hours}h"
 
 
 def codex_usage_state(usage: dict | None) -> UsageState:
@@ -180,10 +177,12 @@ def codex_usage_state(usage: dict | None) -> UsageState:
             percent = float(window["used_percent"])
         except (TypeError, ValueError):
             continue
-        reset = _format_reset_delta(window["reset_at"]) if "reset_at" in window else None
+        label = _window_label(window, label)
+        reset_at = _reset_time(window)
+        reset = format_countdown(reset_at - time.time()) if reset_at is not None else None
         reset_suffix = f" ({reset})" if reset else ""
         parts.append(f"{label} {percent:.0f}%{reset_suffix}")
-        windows.append(UsageWindow(label=label, percent=percent, resets_in=reset))
+        windows.append(UsageWindow(label, percent, reset, reset_at))
 
     if not parts:
         return UsageState(available=False, display="Usage unavailable")
